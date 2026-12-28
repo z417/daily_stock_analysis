@@ -5,18 +5,22 @@ plus Bedrock/SageMaker gateway diagnostics and per-alias router error isolation.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
-from types import ModuleType
+import threading
+import time
+from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import patch
 
 import httpx
 import pytest
+import requests
 
 from src.config import Config, channel_allows_empty_api_key, get_api_keys_for_model
 from src.llm.native_resolve import DeploymentSpec, Unsupported, resolve_deployment
-from src.llm.native_types import NativeConfigError
+from src.llm.native_types import NativeAuthenticationError, NativeConfigError, NativeTimeoutError
 from src.llm.transport import NativeUnifiedRouter, NativeUnifiedTransport, reset_transport_cache
 
 
@@ -37,6 +41,360 @@ def _openai_chat_ok_response(text: str = "OK") -> httpx.Response:
             "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
         },
     )
+
+
+@pytest.fixture
+def azure_default_credential(monkeypatch: pytest.MonkeyPatch):
+    from src.llm import azure_auth
+
+    azure = ModuleType("azure")
+    identity = ModuleType("azure.identity")
+    azure.identity = identity
+    identity.DefaultAzureCredential = lambda **_: SimpleNamespace(
+        get_token=lambda _: SimpleNamespace(token="offline-entra-token")
+    )
+    monkeypatch.setitem(sys.modules, "azure", azure)
+    monkeypatch.setitem(sys.modules, "azure.identity", identity)
+    monkeypatch.setenv("AZURE_USE_DEFAULT_CREDENTIAL", "true")
+    monkeypatch.setenv("AZURE_API_BASE", "https://resource.openai.azure.com")
+    monkeypatch.setenv("AZURE_AI_API_BASE", "https://foundry.services.ai.azure.com")
+    for key in ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN", "AZURE_AI_API_KEY", "AZURE_AI_AD_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    azure_auth.reset_azure_auth_cache()
+    yield identity
+    azure_auth.reset_azure_auth_cache()
+
+
+@pytest.mark.parametrize(("model", "base", "surface", "path", "audience"), [
+    ("azure/dep", "https://resource.openai.azure.com", "", "/openai/deployments/dep/chat/completions", "cognitiveservices"),
+    ("azure/dep", "https://resource.openai.azure.com/openai/v1", "", "/openai/v1/chat/completions", "ai"),
+    ("azure/dep", "https://resource.openai.azure.com", "responses", "/openai/v1/responses", "ai"),
+    ("azure_ai/dep", "https://foundry.services.ai.azure.com", "", "/models/chat/completions", "cognitiveservices"),
+])
+def test_azure_default_credential_wire(azure_default_credential, model, base, surface, path, audience):
+    scopes = []
+    requests = []
+
+    def get_token(scope):
+        scopes.append(scope)
+        return SimpleNamespace(token="offline-entra-token")
+
+    def handler(request):
+        requests.append(request)
+        if surface == "responses":
+            return httpx.Response(200, json={
+                "id": "resp-1", "model": "dep", "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}],
+            })
+        return _openai_chat_ok_response()
+
+    azure_default_credential.DefaultAzureCredential = lambda **_: SimpleNamespace(get_token=get_token)
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    transport.completion(
+        model=model, api_base=base, api_surface=surface, messages=[{"role": "user", "content": "hi"}],
+    )
+    assert scopes == [f"https://{audience}.azure.com/.default"]
+    assert len(requests) == 1
+    assert requests[0].url.path == path
+    assert requests[0].headers["authorization"] == "Bearer offline-entra-token"
+    assert "api-key" not in requests[0].headers
+
+
+@pytest.mark.parametrize("base", [
+    "https://different.openai.azure.com",
+    "https://resource.openai.azure.com.example.com",
+    "http://resource.openai.azure.com",
+    "https://resource.openai.azure.com:8443",
+    "https://user@resource.openai.azure.com",
+])
+def test_azure_default_credential_rejects_other_origins(azure_default_credential, base):
+    spec = resolve_deployment("azure/dep", api_base=base)
+    assert isinstance(spec, DeploymentSpec)
+    assert spec.auth_mode != "azure_default_credential"
+    assert not channel_allows_empty_api_key("openai", base, models=["azure/dep"])
+
+
+def test_azure_default_credential_does_not_override_auth_or_untrusted_probes(azure_default_credential, monkeypatch):
+    assert isinstance(direct := resolve_deployment("azure/dep"), DeploymentSpec)
+    assert direct.auth_mode == "azure_default_credential"
+    assert isinstance(probe := resolve_deployment(
+        "azure/dep", api_base="https://resource.openai.azure.com", params={"_dsa_disable_env_expansion": True},
+    ), DeploymentSpec)
+    assert probe.auth_mode != "azure_default_credential"
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(
+        lambda req: _openai_chat_ok_response(req.headers.get("authorization") or req.headers["api-key"])
+    ))
+    azure_default_credential.DefaultAzureCredential = lambda **_: pytest.fail("unexpected SDK call")
+    monkeypatch.setenv("AZURE_AD_TOKEN", "manual-token")
+    manual = transport.completion(model="azure/dep", messages=[])
+    assert manual.choices[0].message.content == "Bearer manual-token"
+    monkeypatch.setenv("AZURE_API_KEY", "manual-key")
+    key = transport.completion(model="azure/dep", messages=[])
+    assert key.choices[0].message.content == "manual-key"
+
+
+def test_azure_default_credential_missing_dependency(azure_default_credential, monkeypatch):
+    from src.llm.azure_auth import apply_azure_default_credential
+
+    monkeypatch.setitem(sys.modules, "azure.identity", None)
+    with pytest.raises(NativeConfigError) as exc:
+        apply_azure_default_credential({}, provider="azure", url="https://resource.openai.azure.com")
+    assert exc.value.error_code == "azure_auth_dependency_missing"
+
+
+def test_azure_default_credential_redacts_sdk_errors_and_logs(azure_default_credential, caplog):
+    from src.llm.azure_auth import apply_azure_default_credential
+
+    sdk_logger = logging.getLogger("azure.identity._credentials.chained")
+    secret = "unredacted-sdk-proxy-password"
+
+    def get_token(scope):
+        sdk_logger.warning("SDK error: %s", secret)
+        raise RuntimeError(secret)
+
+    azure_default_credential.DefaultAzureCredential = lambda **_: SimpleNamespace(get_token=get_token)
+    with pytest.raises(NativeAuthenticationError) as exc:
+        apply_azure_default_credential({}, provider="azure", url="https://resource.openai.azure.com")
+    assert exc.value.error_code == "azure_default_credential_failed"
+    assert secret not in str(exc.value)
+    assert exc.value.__context__ is None
+    assert secret not in caplog.text
+
+
+def test_azure_default_credential_respects_caller_deadline(azure_default_credential):
+    from src.llm import azure_auth
+
+    block = threading.Event()
+    sdk_calls = []
+
+    def get_token(scope):
+        sdk_calls.append(scope)
+        block.wait(3.0)
+        return SimpleNamespace(token="late-token")
+
+    azure_default_credential.DefaultAzureCredential = lambda **_: SimpleNamespace(get_token=get_token)
+    headers = {}
+    start = time.monotonic()
+    try:
+        for _ in range(2):
+            with pytest.raises(NativeTimeoutError) as exc:
+                azure_auth.apply_azure_default_credential(
+                    headers, provider="azure", url="https://resource.openai.azure.com", timeout=0.1,
+                )
+            assert exc.value.error_code == "azure_default_credential_timeout"
+        assert time.monotonic() - start < 1.0
+        assert len(sdk_calls) == 1
+        assert headers == {}
+    finally:
+        block.set()
+        assert azure_auth._ACQUISITION_SLOT.acquire(timeout=3)
+        azure_auth._ACQUISITION_SLOT.release()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["credential", "missing_sdk", "timeout"])
+def test_azure_default_credential_failure_fails_over_within_alias(
+    azure_default_credential, monkeypatch, stream, failure,
+):
+    from src.llm import azure_auth
+
+    block = threading.Event()
+
+    def get_token(scope):
+        if failure == "timeout":
+            block.wait(3.0)
+            return SimpleNamespace(token="late-token")
+        raise RuntimeError("offline credential failure")
+
+    def handle(request):
+        assert request.url.host == "backup.openai.azure.com"
+        assert request.headers["api-key"] == "offline-backup-key"
+        assert "authorization" not in request.headers
+        if stream:
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=(
+                'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            ))
+        return _openai_chat_ok_response()
+
+    azure_default_credential.DefaultAzureCredential = lambda **_: SimpleNamespace(get_token=get_token)
+    if failure == "missing_sdk":
+        monkeypatch.setitem(sys.modules, "azure.identity", None)
+    elif failure == "timeout":
+        monkeypatch.setattr(azure_auth, "_MAX_AUTH_SECONDS", 0.1)
+    router = NativeUnifiedRouter(
+        model_list=[
+            {"model_name": "alias", "litellm_params": {"model": "azure/primary", "priority": 0}},
+            {"model_name": "alias", "litellm_params": {
+                "model": "azure/backup", "api_base": "https://backup.openai.azure.com",
+                "api_key": "offline-backup-key", "priority": 1,
+            }},
+        ],
+        http_transport=httpx.MockTransport(handle),
+    )
+
+    try:
+        result = router.completion(model="alias", messages=[], stream=stream, num_retries=1, timeout=5)
+        if stream:
+            try:
+                assert next(iter(result)).choices[0].delta.content == "OK"
+            finally:
+                result.close()
+        else:
+            assert result.choices[0].message.content == "OK"
+        assert [candidate.wire_model for candidate in router.pool.peek_candidates("alias")] == ["backup"]
+    finally:
+        block.set()
+        assert azure_auth._ACQUISITION_SLOT.acquire(timeout=3)
+        azure_auth._ACQUISITION_SLOT.release()
+
+
+@pytest.mark.parametrize(("base_key", "provider", "base"), [
+    ("AZURE_API_BASE", "azure", "https://resource.openai.azure.com/openai/v1"),
+    ("AZURE_OPENAI_ENDPOINT", "azure", "https://resource.openai.azure.com/openai/v1"),
+    ("AZURE_AI_API_BASE", "azure_ai", "https://foundry.services.ai.azure.com"),
+])
+def test_process_azure_default_credential_channel_agrees_across_status_and_smoke(
+    azure_default_credential, tmp_path, base_key, provider, base,
+):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return _openai_chat_ok_response("DSA_GENERATION_BACKEND_SMOKE_OK")
+
+    env_path = tmp_path / ".env"
+    svc = SystemConfigService(manager=ConfigManager(env_path=env_path))
+    env = {
+        "ENV_FILE": str(env_path),
+        "STOCK_LIST": "600519",
+        "AZURE_USE_DEFAULT_CREDENTIAL": "true",
+        base_key: base,
+        "LLM_CHANNELS": "primary",
+        "LLM_PRIMARY_PROTOCOL": "openai",
+        "LLM_PRIMARY_BASE_URL": base,
+        "LLM_PRIMARY_MODELS": f"{provider}/dep",
+    }
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handle))
+    with patch.dict(os.environ, env, clear=True), use_transport(transport):
+        assert Config._load_from_env().litellm_model == f"{provider}/dep"
+        status = svc.get_generation_backend_status()
+        assert status["primary"]["available"], status
+        setup = svc.get_setup_status()
+        primary = next(check for check in setup["checks"] if check["key"] == "llm_primary")
+        assert primary["status"] == "configured", primary
+        assert calls == []
+        smoke = svc.test_generation_backend(mode="text")
+        assert smoke["success"], smoke
+    assert len(calls) == 1
+    assert calls[0].headers["authorization"] == "Bearer offline-entra-token"
+
+
+def test_azure_default_credential_model_discovery(azure_default_credential, tmp_path, monkeypatch):
+    from src.core.config_manager import ConfigManager
+    from src.services.system_config_service import SystemConfigService
+
+    scopes = []
+    calls = []
+    responses = iter([
+        (200, b'{"data":[{"id":"other-dep"},{"id":"offline-entra-token"}]}'),
+        (200, b'{"data":[{"id":"other-dep"}]}'),
+        (401, b'{"error":{"message":"Rejected token offline-entra-token"}}'),
+    ])
+
+    def get_token(scope):
+        scopes.append(scope)
+        return SimpleNamespace(token="offline-entra-token")
+
+    def send(session, request, **kwargs):
+        calls.append(request)
+        assert kwargs["allow_redirects"] is False
+        response = requests.Response()
+        if not (request.headers.get("Authorization") == "Bearer offline-entra-token" or request.headers.get("api-key")):
+            response.status_code = 401
+            response._content = b'{"error":{"message":"Missing Azure authentication"}}'
+        else:
+            response.status_code, response._content = next(responses)
+        return response
+
+    azure_default_credential.DefaultAzureCredential = lambda **_: SimpleNamespace(get_token=get_token)
+    monkeypatch.setattr(requests.Session, "send", send)
+    svc = SystemConfigService(manager=ConfigManager(env_path=tmp_path / ".env"))
+    inputs = {
+        "name": "primary", "protocol": "openai", "base_url": "https://resource.openai.azure.com/openai/v1",
+        "api_key": "", "models": ["azure/dep"],
+    }
+    with patch("requests.sessions.get_netrc_auth", return_value=("netrc-user", "netrc-secret")):
+        result = svc.discover_llm_channel_models(**inputs)
+    assert result["success"], result
+    assert result["models"] == ["azure/other-dep"]
+    assert calls[0].url == "https://resource.openai.azure.com/openai/v1/models"
+    assert calls[0].headers["Authorization"] == "Bearer offline-entra-token"
+    assert "api-key" not in calls[0].headers
+    assert scopes == ["https://ai.azure.com/.default"]
+
+    explicit = svc.discover_llm_channel_models(**inputs, extra_headers={"api-key": "offline-manual-key"})
+    assert explicit["success"], explicit
+    assert calls[1].headers["api-key"] == "offline-manual-key"
+    assert "Authorization" not in calls[1].headers
+    untrusted = svc.discover_llm_channel_models(**{
+        **inputs, "base_url": "https://untrusted.openai.azure.com/openai/v1",
+    })
+    assert not untrusted["success"]
+    assert len(calls) == 2
+    assert scopes == ["https://ai.azure.com/.default"]
+
+    rejected = svc.discover_llm_channel_models(**inputs)
+    assert not rejected["success"], rejected
+    assert "[REDACTED]" in rejected["error"]
+    assert "offline-entra-token" not in repr(rejected)
+
+    monkeypatch.setitem(sys.modules, "azure.identity", None)
+    missing_sdk = svc.discover_llm_channel_models(**inputs)
+    assert missing_sdk["error_code"] == "config_error"
+    assert missing_sdk["details"]["reason"] == "azure_auth_dependency_missing"
+    assert len(calls) == 3
+
+
+def test_azure_default_credential_config_doctor_vision_and_channel_probe(azure_default_credential, tmp_path):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.doctor_service import run_doctor_diagnostics
+    from src.services.image_stock_extractor import _call_litellm_vision
+    from src.services.system_config_service import SystemConfigService
+
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return _openai_chat_ok_response()
+
+    base = "https://resource.openai.azure.com"
+    cfg = Config(
+        litellm_model="azure/dep", vision_model="azure/dep", stock_list=["600519"],
+        database_path=str(tmp_path / "doctor.db"), log_dir=str(tmp_path),
+    )
+    svc = SystemConfigService(manager=ConfigManager(env_path=tmp_path / ".env"))
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    with patch("src.services.image_stock_extractor.get_config", return_value=cfg), use_transport(transport):
+        assert run_doctor_diagnostics(cfg)["checks"]["llm"]["ready"] is True
+        assert requests == []
+        assert _call_litellm_vision("test-image-payload", "image/png") == "OK"
+        assert channel_allows_empty_api_key("openai", base, models=["azure/dep"])
+        assert not channel_allows_empty_api_key("openai", base, models=["azure/dep", "openai/dep"])
+        result = svc.test_llm_channel(name="azure", protocol="openai", base_url=base, api_key="", models=["azure/dep"])
+        assert result["success"], result
+        blocked = svc.test_llm_channel(
+            name="azure", protocol="openai", base_url="https://other.openai.azure.com", api_key="", models=["azure/dep"],
+        )
+        assert not blocked["success"]
+    assert len(requests) == 2
+    assert all(req.headers["authorization"] == "Bearer offline-entra-token" for req in requests)
 
 
 def test_azure_classic_v1_entra_and_foundry_wire_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -408,8 +766,316 @@ def test_vertex_adc_missing_google_auth_gives_clear_install_hint(monkeypatch: py
     reset_transport_cache()
 
 
+@pytest.mark.parametrize(("prefix", "model", "base"), [
+    ("bedrock", "openai.gpt-oss-20b-1:0", "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"),
+    ("bedrock_mantle", "openai.gpt-oss-20b", "https://bedrock-mantle.us-west-2.api.aws/v1"),
+])
+def test_bedrock_direct_and_settings_probe(monkeypatch, tmp_path, prefix, model, base):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-aws-token")
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-key")
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return _openai_chat_ok_response()
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    entry = f"{prefix}/{model}"
+    result = transport.completion(
+        model=entry, messages=[{"role": "user", "content": "hi"}], max_tokens=256,
+    )
+    assert result.choices[0].message.content == "OK"
+    assert json.loads(calls[0].content)["max_completion_tokens"] == 256
+    service = SystemConfigService(manager=ConfigManager(env_path=tmp_path / ".env"))
+    with use_transport(transport):
+        probe = service.test_llm_channel(
+            name="primary", protocol="openai", base_url=base, api_key="channel-key", models=[entry],
+        )
+    assert probe["success"], probe
+    assert len(calls) == 2
+    for request, key in zip(calls, ("test-aws-token", "channel-key")):
+        assert str(request.url) == f"{base}/chat/completions"
+        assert request.headers["authorization"] == f"Bearer {key}"
+        body = json.loads(request.content)
+        assert body["model"] == model
+        assert "max_tokens" not in body
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_bedrock_invoke_rejects_gpt_oss_profile_before_http(monkeypatch, stream):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-key")
+    profile = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-oss-20b-1:0"
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected Bedrock request"))
+    )
+    with pytest.raises(NativeConfigError, match="Claude or Nova.*Converse"):
+        result = transport.completion(
+            model=f"bedrock/invoke/{profile}",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=stream,
+        )
+        if stream:
+            list(result)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("prefix", "service", "model"), [
+    ("bedrock", "bedrock", "openai.gpt-oss-20b-1:0"),
+    ("bedrock_mantle", "bedrock-mantle", "openai.gpt-oss-20b"),
+])
+def test_bedrock_signs_final_request(monkeypatch, stream, prefix, service, model):
+    pytest.importorskip("botocore")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("BEDROCK_USE_AWS_CREDENTIALS", "true")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "test-session")
+    captured = []
+
+    def handler(request):
+        captured.append(request)
+        if stream:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=(
+                'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n'
+                'data: [DONE]\n\n'
+            ))
+        return _openai_chat_ok_response()
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    result = transport.completion(
+        model=f"{prefix}/{model}", messages=[{"role": "user", "content": "你好"}], stream=stream,
+    )
+    if stream:
+        assert list(result)
+    else:
+        assert result.choices[0].message.content == "OK"
+    [request] = captured
+    assert json.loads(request.content)["model"] == model
+    assert request.headers["x-amz-security-token"] == "test-session"
+    auth = request.headers["authorization"]
+    assert auth.startswith("AWS4-HMAC-SHA256 Credential=test-access/")
+    assert f"/us-east-1/{service}/aws4_request" in auth
+    assert "test-secret" not in str(request.headers)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prefix", ["", "responses/"])
+@pytest.mark.parametrize(("model", "path"), [
+    ("openai.gpt-5.4", "/openai/v1/responses"),
+    ("openai.gpt-oss-20b", "/v1/responses"),
+])
+def test_mantle_explicit_responses_uses_model_route(monkeypatch, stream, prefix, model, path):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        reply = {
+            "id": "resp_1", "model": model, "status": "completed",
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "OK"}]}],
+        }
+        if stream:
+            events = [
+                {"type": "response.output_text.delta", "delta": "OK"},
+                {"type": "response.completed", "response": reply},
+            ]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+        return httpx.Response(200, json=reply)
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(respond))
+    result = transport.completion(
+        model=f"bedrock_mantle/{prefix}{model}", api_surface="responses",
+        messages=[{"role": "user", "content": "hi"}], stream=stream, api_key="fixture",
+    )
+    if stream:
+        assert "".join(c.choices[0].delta.content or "" for c in result if c.choices) == "OK"
+    else:
+        assert result.choices[0].message.content == "OK"
+    [request] = calls
+    assert str(request.url) == f"https://bedrock-mantle.us-east-1.api.aws{path}"
+    payload = json.loads(request.content)
+    assert payload["model"] == model and payload["store"] is False
+    assert "input" in payload and "messages" not in payload
+
+
+@pytest.mark.parametrize(("base", "model", "surface", "path", "wire_model"), [
+    ("https://bedrock-mantle.us-east-1.api.aws/v1", "bedrock_mantle/openai.gpt-5.4",
+     "responses", "/openai/v1/responses", "openai.gpt-5.4"),
+    ("https://bedrock-mantle.us-east-1.api.aws/v1", "bedrock_mantle/responses/openai.gpt-oss-20b",
+     "responses", "/v1/responses", "openai.gpt-oss-20b"),
+    ("https://bedrock-mantle.us-east-1.api.aws/openai/v1", "bedrock_mantle/openai.gpt-oss-20b",
+     "chat_completions", "/v1/chat/completions", "openai.gpt-oss-20b"),
+    ("https://bedrock-mantle.us-east-1.api.aws/openai/v1", "bedrock_mantle/openai.gpt-oss-20b",
+     "responses", "/v1/responses", "openai.gpt-oss-20b"),
+    ("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "bedrock/us.openai.gpt-5.4",
+     "responses", "/openai/v1/responses", "us.openai.gpt-5.4"),
+    ("https://relay.example/v1", "bedrock/us.amazon.nova-lite-v1:0",
+     "chat_completions", "/v1/chat/completions", "bedrock/us.amazon.nova-lite-v1:0"),
+    ("https://relay.example/v1", "bedrock_mantle/openai.gpt-5.4",
+     "responses", "/v1/responses", "bedrock_mantle/openai.gpt-5.4"),
+])
+def test_bedrock_channel_validation_probe_and_runtime(tmp_path, base, model, surface, path, wire_model):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    env_path = tmp_path / ".env"
+    service = SystemConfigService(manager=ConfigManager(env_path=env_path))
+    alias = f"openai/{model}" if model == wire_model else model
+    channel = {
+        "LLM_CHANNELS": "custom",
+        "LLM_CUSTOM_PROTOCOL": "openai",
+        "LLM_CUSTOM_API_SURFACE": surface,
+        "LLM_CUSTOM_BASE_URL": base,
+        "LLM_CUSTOM_API_KEY": "channel-key",
+        "LLM_CUSTOM_MODELS": model,
+        "LITELLM_MODEL": alias,
+    }
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if surface == "chat_completions":
+            return _openai_chat_ok_response()
+        return httpx.Response(200, json={
+            "id": "resp_1", "status": "completed", "model": wire_model,
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "OK"}]}],
+        })
+
+    http = httpx.MockTransport(respond)
+    env = {"ENV_FILE": str(env_path), "AWS_REGION": "us-east-1", "AWS_BEARER_TOKEN_BEDROCK": "ambient-key"}
+    with patch.dict(os.environ, env, clear=True), use_transport(NativeUnifiedTransport(http_transport=http)):
+        validation = service.validate(items=[{"key": k, "value": v} for k, v in channel.items()])
+        assert validation["valid"], validation
+        probe = service.test_llm_channel(
+            name="custom", protocol="openai", api_surface=surface, base_url=base,
+            api_key=channel["LLM_CUSTOM_API_KEY"], models=[model],
+        )
+        assert probe["success"], probe
+        os.environ.update(channel)
+        config = Config._load_from_env()
+        assert not config.llm_channel_config_issues
+        assert [entry["model_name"] for entry in config.llm_model_list] == [alias]
+        router = NativeUnifiedRouter(model_list=config.llm_model_list, http_transport=http)
+        result = router.completion(model=config.litellm_model, messages=[{"role": "user", "content": "hi"}])
+        assert result.choices[0].message.content == "OK"
+
+    assert len(calls) == 2
+    for request in calls:
+        assert request.url.host == httpx.URL(base).host
+        assert request.url.path == path
+        assert request.headers["authorization"] == "Bearer channel-key"
+        body = json.loads(request.content)
+        assert body["model"] == wire_model
+        assert ("input" in body) == (surface == "responses")
+
+
+def test_bedrock_responses_channel_rejects_conflicting_api_prefix():
+    from src.config import apply_litellm_api_surface, find_incompatible_llm_channel_models
+
+    model = "bedrock/converse/us.amazon.nova-lite-v1:0"
+    assert find_incompatible_llm_channel_models([model], "openai", "responses") == [model]
+    with pytest.raises(ValueError, match="Responses"):
+        apply_litellm_api_surface(model, "responses")
+
+
+def test_binary_stream_requires_decoder_before_dispatch(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setitem(sys.modules, "botocore.eventstream", None)
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda _request: pytest.fail("unexpected HTTP request")),
+    )
+    with pytest.raises(NativeConfigError, match="pip install.*botocore"):
+        list(transport.completion(
+            model="bedrock/converse/us.amazon.nova-lite-v1:0", api_key="fixture",
+            messages=[{"role": "user", "content": "hi"}], stream=True,
+        ))
+
+
+def test_bedrock_signing_is_opt_in_and_never_for_an_untrusted_probe(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    model = "bedrock/openai.gpt-oss-20b-1:0"
+    direct = resolve_deployment(model)
+    assert isinstance(direct, DeploymentSpec) and not direct.auth_mode
+    monkeypatch.setenv("BEDROCK_USE_AWS_CREDENTIALS", "true")
+    for params in (
+        {"_dsa_disable_env_expansion": True},
+        {"api_key": "explicit-api-key"},
+        {"api_base": "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"},
+    ):
+        resolved = resolve_deployment(model, params=params)
+        assert isinstance(resolved, DeploymentSpec) and not resolved.auth_mode
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    explicit = resolve_deployment(model)
+    assert isinstance(explicit, DeploymentSpec) and explicit.api_key == "env-token"
+    assert explicit.auth_mode != "bedrock_sigv4"
+
+
+def test_bedrock_environment_setup_and_smoke(tmp_path):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    env_path = tmp_path / ".env"
+    service = SystemConfigService(manager=ConfigManager(env_path=env_path))
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return _openai_chat_ok_response("DSA_GENERATION_BACKEND_SMOKE_OK")
+
+    env = {
+        "ENV_FILE": str(env_path),
+        "STOCK_LIST": "600519",
+        "AWS_REGION": "us-west-2",
+        "AWS_BEARER_TOKEN_BEDROCK": "offline-test-token",
+        "LITELLM_MODEL": "bedrock/openai.gpt-oss-20b-1:0",
+    }
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    with patch.dict(os.environ, env, clear=True), use_transport(transport):
+        status = service.get_generation_backend_status()
+        assert status["primary"]["available"], status
+        setup = service.get_setup_status()
+        primary = next(check for check in setup["checks"] if check["key"] == "llm_primary")
+        assert primary["status"] == "configured", primary
+        assert not calls
+        smoke = service.test_generation_backend(mode="text")
+        assert smoke["success"], smoke
+    assert len(calls) == 1
+    assert calls[0].headers["authorization"] == "Bearer offline-test-token"
+    assert "offline-test-token" not in repr((setup, status, smoke))
+
+
+def test_bedrock_tokens_stay_bound_to_the_regional_service(monkeypatch):
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-aws-token")
+    model = "bedrock_mantle/openai.gpt-oss-20b"
+    explicit = resolve_deployment(model, api_base="https://bedrock-mantle.us-east-1.api.aws/openai/v1")
+    assert isinstance(explicit, DeploymentSpec)
+    assert explicit.api_key == "test-aws-token"
+    assert explicit.endpoint_url == "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
+    other = resolve_deployment(model, api_base="https://bedrock-mantle.us-west-2.api.aws/v1")
+    assert isinstance(other, DeploymentSpec) and not other.api_key
+    for base in ("https://bedrock-mantle.us-east-1.api.aws.example/v1", "http://bedrock-mantle.us-east-1.api.aws/v1"):
+        assert isinstance(resolve_deployment(model, api_base=base), Unsupported)
+    monkeypatch.setenv("AWS_REGION", "us-east-1.example/path")
+    assert isinstance(resolve_deployment(model), Unsupported)
+
+
 def test_bedrock_sagemaker_gateway_error_and_per_alias_isolation() -> None:
-    """Bedrock & SageMaker fail with actionable gateway guidance without breaking independent valid aliases."""
+    """Unconfigured Bedrock and SageMaker IAM routes keep gateway guidance."""
     for model, expected_provider in (
         ("bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", "bedrock"),
         ("bedrock_mantle/openai.gpt-oss-120b-1:0", "bedrock_mantle"),
@@ -922,6 +1588,14 @@ def test_p1_4_keyless_bedrock_channel_test_and_router_message_length(tmp_path: A
     assert res["success"] is False
     assert res["details"]["reason"] == "unsupported_provider_requires_gateway"
     assert res["details"]["hint_code"] == "gateway_required"
+    assert "API key" in res["error"]
+    assert "BEDROCK_USE_AWS_CREDENTIALS" in res["error"]
+
+    sagemaker = svc.test_llm_channel(
+        name="aws_sagemaker", protocol="sagemaker", base_url="", api_key="", models=["sagemaker/my-endpoint"],
+    )
+    assert sagemaker["details"]["hint_code"] == "gateway_required"
+    assert "LLM_CHANNELS=custom" in sagemaker["error"]
 
     long_alias = "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"
     router = NativeUnifiedRouter(

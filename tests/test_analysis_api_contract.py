@@ -455,6 +455,149 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         self.assertEqual(run_market_review.call_args.kwargs["override_region"], "jp,kr")
         self.assertEqual(config.market_review_region, "cn")
 
+    def test_market_review_status_endpoint_returns_live_stage_progress_and_message(self) -> None:
+        """Issue #2731: background market review forwards stage progress to task queue and GET /status exposes message."""
+        if (
+            trigger_market_review is None
+            or get_analysis_status is None
+            or analysis_endpoint_module is None
+        ):
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        class CapturingExecutor:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def submit(self, fn, *args, **kwargs):
+                self.calls.append((fn, args, kwargs))
+                return Future()
+
+        original_queue_instance = AnalysisTaskQueue._instance
+        try:
+            AnalysisTaskQueue._instance = None
+            queue = AnalysisTaskQueue(max_workers=1)
+            executor = CapturingExecutor()
+            queue._executor = executor
+            sse_events: list[tuple[str, dict]] = []
+            queue._broadcast_event = lambda event_type, data: sse_events.append((event_type, data))
+
+            polled_snapshots: list[tuple[str, int | None, str | None]] = []
+
+            def _fake_run_market_review(**kwargs):
+                cb = kwargs.get("progress_callback")
+                self.assertTrue(callable(cb))
+                cb(20, "正在获取主要指数行情...")
+                snap1 = get_analysis_status(kwargs["query_id"])
+                polled_snapshots.append((snap1.status, snap1.progress, snap1.message))
+
+                cb(70, "正在调用大模型生成复盘报告（等待模型响应）...")
+                snap2 = get_analysis_status(kwargs["query_id"])
+                polled_snapshots.append((snap2.status, snap2.progress, snap2.message))
+
+                return SimpleNamespace(
+                    report="## 大盘复盘\n\n正文",
+                    market_review_payload={"kind": "market_review", "region": "cn", "sections": []},
+                )
+
+            request = analysis_endpoint_module.MarketReviewRequest(
+                send_notification=False,
+                region="cn",
+            )
+            config = Config(market_review_region="cn")
+
+            with patch.object(
+                analysis_endpoint_module,
+                "_try_acquire_market_review_lock",
+                return_value=object(),
+            ), patch.object(
+                analysis_endpoint_module,
+                "_build_market_review_runtime",
+                return_value=(MagicMock(), MagicMock(), MagicMock()),
+            ), patch(
+                "src.core.market_review.run_market_review",
+                side_effect=_fake_run_market_review,
+            ), patch(
+                "api.v1.endpoints.analysis.get_task_queue",
+                return_value=queue,
+            ), patch.object(
+                analysis_endpoint_module,
+                "_release_market_review_lock",
+            ):
+                accepted = trigger_market_review(request=request, config=config)
+                worker, args, kwargs = executor.calls[0]
+                worker(*args, **kwargs)
+                completed = get_analysis_status(accepted.task_id)
+
+            self.assertEqual(
+                polled_snapshots,
+                [
+                    ("processing", 20, "正在获取主要指数行情..."),
+                    ("processing", 70, "正在调用大模型生成复盘报告（等待模型响应）..."),
+                ],
+            )
+            self.assertEqual(completed.status, "completed")
+            self.assertEqual(completed.progress, 100)
+            self.assertEqual(completed.message, "任务执行完成")
+
+            progress_events = [
+                (data["progress"], data["message"])
+                for event_type, data in sse_events
+                if event_type == "task_progress"
+            ]
+            self.assertEqual(
+                progress_events,
+                [
+                    (20, "正在获取主要指数行情..."),
+                    (70, "正在调用大模型生成复盘报告（等待模型响应）..."),
+                ],
+            )
+        finally:
+            AnalysisTaskQueue._instance = original_queue_instance
+
+    def test_market_review_background_progress_callback_is_fail_open(self) -> None:
+        """Issue #2731: errors from task_queue.update_task_progress must never fail market review."""
+        if analysis_endpoint_module is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        failing_queue = MagicMock()
+        failing_queue.update_task_progress.side_effect = RuntimeError("queue lock failure")
+
+        def _fake_run_market_review(**kwargs):
+            kwargs["progress_callback"](45, "正在获取行业板块与概念题材榜...")
+            return SimpleNamespace(
+                report="## 大盘复盘",
+                market_review_payload={"kind": "market_review", "region": "cn", "sections": []},
+            )
+
+        with patch.object(
+            analysis_endpoint_module,
+            "_build_market_review_runtime",
+            return_value=(MagicMock(), MagicMock(), MagicMock()),
+        ), patch(
+            "src.core.market_review.run_market_review",
+            side_effect=_fake_run_market_review,
+        ), patch(
+            "api.v1.endpoints.analysis.get_task_queue",
+            return_value=failing_queue,
+        ), patch.object(
+            analysis_endpoint_module,
+            "_release_market_review_lock",
+        ):
+            payload = analysis_endpoint_module._run_market_review_background(
+                send_notification=False,
+                effective_region="cn",
+                lock_token=None,
+                config=SimpleNamespace(report_language="zh", market_review_region="cn"),
+                query_id="task-fail-open",
+            )
+
+        self.assertEqual(payload["result"], "## 大盘复盘")
+        failing_queue.update_task_progress.assert_called_once_with(
+            "task-fail-open",
+            45,
+            "正在获取行业板块与概念题材榜...",
+        )
+
     def test_market_review_background_uses_runtime_region_when_request_omits_override(self) -> None:
         if analysis_endpoint_module is None:
             self.skipTest("analysis endpoint helpers unavailable in this environment")
@@ -4812,6 +4955,56 @@ class BatchTaskQueueContractTestCase(unittest.TestCase):
         # The failure branch must clear the stored canonical-id key so the index
         # does not linger in the analyzing set (a residue would force 409 forever).
         self.assertNotIn("sh000016", queue._analyzing_stocks)
+
+    def test_skipped_empty_code_keeps_index_targets_aligned(self) -> None:
+        from src.services.stock_list_parser import parse_analysis_target
+
+        index_target = parse_analysis_target("sh000016")
+        stock_target = parse_analysis_target("600519")
+        self.assertEqual(index_target.asset_type, "index")
+        self.assertEqual(stock_target.asset_type, "stock")
+
+        queue = self._executor_stub_queue()
+        accepted, duplicates = queue.submit_tasks_batch(
+            ["", "sh000016", "600519"],
+            analysis_targets=[None, index_target, stock_target],
+            report_type="detailed",
+        )
+
+        self.assertEqual(duplicates, [])
+        self.assertEqual(len(accepted), 2)
+        by_code = {task.stock_code: task for task in accepted}
+        self.assertEqual(set(by_code), {"sh000016", "600519"})
+
+        index_task = by_code["sh000016"]
+        stock_task = by_code["600519"]
+        self.assertIs(index_task.analysis_target, index_target)
+        self.assertEqual(index_task.asset_type, "index")
+        self.assertEqual(index_task.dedupe_key, "sh000016")
+        self.assertIsNone(stock_task.analysis_target)
+        self.assertIsNone(stock_task.asset_type)
+        self.assertEqual(stock_task.dedupe_key, "600519")
+        self.assertTrue(queue.is_analyzing("600519"))
+
+    def test_multiple_leading_blank_codes_do_not_drop_trailing_index_target(self) -> None:
+        from src.services.stock_list_parser import parse_analysis_target
+
+        index_target = parse_analysis_target("sh000016")
+        queue = self._executor_stub_queue()
+        accepted, duplicates = queue.submit_tasks_batch(
+            ["", "   ", "sh000016", "000016"],
+            analysis_targets=[None, None, index_target, None],
+            report_type="detailed",
+        )
+        self.assertEqual(duplicates, [])
+        self.assertEqual(len(accepted), 2)
+        by_code = {task.stock_code: task for task in accepted}
+        self.assertIs(by_code["sh000016"].analysis_target, index_target)
+        self.assertEqual(by_code["sh000016"].asset_type, "index")
+        self.assertEqual(by_code["sh000016"].dedupe_key, "sh000016")
+        self.assertIsNone(by_code["000016"].analysis_target)
+        self.assertIsNone(by_code["000016"].asset_type)
+        self.assertEqual(by_code["000016"].dedupe_key, "000016")
 
 
 class ImageStockExtractorContractTestCase(unittest.TestCase):

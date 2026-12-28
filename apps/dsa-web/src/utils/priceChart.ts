@@ -33,6 +33,75 @@ export interface PriceChartDatum {
 export type RsiRegime = 'oversold' | 'overbought' | 'neutral';
 export type MacdSignalState = 'bullish_cross' | 'bearish_cross' | 'bullish' | 'bearish' | 'neutral';
 
+export interface FocusPriceOverlay {
+  values: readonly number[];
+  preserveAll: boolean;
+}
+
+/**
+ * A display-only range for rare, extreme sessions. Keep every date and actual
+ * price in the chart data. Do not suppress sustained trends, ordinary volatility,
+ * the latest close, or any strategy level.
+ */
+export function getFocusedPriceDomain(
+  data: readonly PriceChartDatum[],
+  levels: readonly number[],
+  fullDomain: readonly [number, number],
+  overlays: readonly FocusPriceOverlay[] = [],
+): [number, number] | null {
+  if (data.length < 20) return null;
+  const lows = data.map(d => Math.min(d.low, d.close)).sort((a, b) => a - b);
+  const highs = data.map(d => Math.max(d.high, d.close)).sort((a, b) => a - b);
+  const quantile = (sorted: number[], q: number) => {
+    const index = (sorted.length - 1) * q;
+    const lo = Math.floor(index);
+    return sorted[lo] + (sorted[Math.ceil(index)] - sorted[lo]) * (index - lo);
+  };
+  const q1 = quantile(lows, 0.25);
+  const q3 = quantile(highs, 0.75);
+  const spread = q3 - q1;
+  if (!Number.isFinite(spread) || spread <= 0) return null;
+  const inliers = data.filter(d => Math.min(d.low, d.close) >= q1 - 3 * spread
+    && Math.max(d.high, d.close) <= q3 + 3 * spread);
+  const excluded = data.length - inliers.length;
+  // Only isolate a small minority of sessions; a new trading regime should
+  // not look like a handful of anomalous points.
+  if (excluded === 0 || excluded > Math.floor(data.length * 0.05)) return null;
+  const values = [
+    ...inliers.flatMap(d => [d.low, d.high, d.close]),
+    data[data.length - 1].close,
+    ...levels,
+  ];
+  // Explicitly enabled overlays must remain entirely visible. Default overlays
+  // may clip only a rare minority of observations, as with the price series.
+  // Always include their latest value (when available).
+  for (const overlay of overlays) {
+    if (overlay.preserveAll) values.push(...overlay.values);
+    else if (overlay.values.length) values.push(overlay.values[overlay.values.length - 1]);
+  }
+  const paddedDomain = (points: readonly number[]): [number, number] | null => {
+    const min = Math.min(...points);
+    const max = Math.max(...points);
+    const span = max - min;
+    if (!Number.isFinite(span) || span <= 0) return null;
+    const pad = Math.max(span * 0.08, Math.abs(max) * Number.EPSILON);
+    // A Bollinger lower band can be negative even for positive prices.
+    return [min < 0 ? min - pad : Math.max(0, min - pad), max + pad];
+  };
+  const base = paddedDomain(values);
+  if (!base) return null;
+  for (const overlay of overlays) {
+    if (overlay.preserveAll) continue;
+    const clipped = overlay.values.filter(value => value < base[0] || value > base[1]).length;
+    if (clipped > Math.floor(overlay.values.length * 0.05)) values.push(...overlay.values);
+  }
+  const focused = paddedDomain(values);
+  if (!focused) return null;
+  // Do not alter the presentation without a substantial gain.
+  return focused[1] - focused[0] <= (fullDomain[1] - fullDomain[0]) / 3
+    ? focused : null;
+}
+
 export interface QuantTelemetrySummary {
   riskRewardRatio: number | null;
   upsidePct: number | null;
@@ -53,19 +122,33 @@ export interface QuantTelemetrySummary {
 const INDICATOR_PREFIX_RE = /(?:MA|BOLL|RSI|KDJ|MACD|WR|BIAS|T\+)\s*(?:\d+\s*\/\s*)*$/i;
 const NON_PRICE_UNIT_RE = /^(?:%|percent(?:age)?\b|百分之|퍼센트|日|周|週|月|年|天|个交易日|倍|거래일|일|주|개월|년|배|(?:[-‐‑–]\s*)?(?:(?:trading\s+)?(?:days?|sessions?|periods?)|weeks?|months?|years?|times?|x|d)\b)/i;
 const MOVING_AVERAGE_PERIOD_LIST_RE = /\b\d+(?:\.\d+)?(?:(?:\s*[-‐‑–—/,、·，]+\s*(?:(?:and|or|to|&|和|및|와)\s*)?|\s+(?:and|or|to|&|和|및|와)\s*|(?:和|및|와)\s*)\d+(?:\.\d+)?){1,}\s*(?:[-‐‑–—]\s*)?(?:(?:trading\s+)?(?:days?|sessions?|periods?|weeks?|months?|years?|d)|日|周|週|月|年|天|거래일|일|주|개월|년|배|MA|moving\s+averages?)(?![A-Za-z])/giu;
-const CURRENT_PRICE_CONTEXT_RE = /(?:current|latest|last|market)\s+price(?:\s+(?:is|of|at))?\s*[:：]?\s*(?:about|around|approx(?:imately)?|approximately)?\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/i;
-const CJK_CURRENT_PRICE_CONTEXT_RE = /(?:当前价(?:格)?|目前价(?:格)?|现价)\s*(?:(?:约|大约)\s*)?(?:(?:是|为|在)\s*)?(?:[:：]\s*)?(?:(?:约|大约)\s*)?(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu;
-const KOREAN_CURRENT_PRICE_CONTEXT_RE = /(?:현재\s*가격?|시세)\s*(?:는|이|가)?\s*(?:[:：]\s*)?약?\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu;
+const CURRENCY_PREFIX_SOURCE = '(?:(?:(?:HK|US|NT|AU|A)\\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\\b)\\s*)';
+const CURRENT_PRICE_CONTEXT_RE = new RegExp(
+  `(?:current|latest|last|market)\\s+price(?:\\s+(?:is|of|at))?\\s*[:：]?\\s*(?:about|around|approx(?:imately)?|approximately)?\\s*${CURRENCY_PREFIX_SOURCE}?$`,
+  'i',
+);
+const CJK_CURRENT_PRICE_CONTEXT_RE = new RegExp(
+  `(?:当前价(?:格)?|目前价(?:格)?|现价)\\s*(?:(?:约|大约)\\s*)?(?:(?:是|为|在)\\s*)?(?:[:：]\\s*)?(?:(?:约|大约)\\s*)?${CURRENCY_PREFIX_SOURCE}?$`,
+  'iu',
+);
+const KOREAN_CURRENT_PRICE_CONTEXT_RE = new RegExp(
+  `(?:현재\\s*가격?|시세)\\s*(?:는|이|가)?\\s*(?:[:：]\\s*)?약?\\s*${CURRENCY_PREFIX_SOURCE}?$`,
+  'iu',
+);
 
-const PRICE_UNIT_AFTER_RE = /^\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY|dollars?|euros?)\b|元|美元|美金|港元|港币|港幣|日元|新台币|新臺幣|円|원)/iu;
-const PRICE_UNIT_BEFORE_RE = /(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)$/iu;
+const PRICE_UNIT_AFTER_RE = /^\s*(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY|dollars?|euros?)\b|元|美元|美金|港元|港币|港幣|澳元|澳币|日元|新台币|新臺幣|円|원)/iu;
+const PRICE_UNIT_BEFORE_RE = /(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\b)\s*$/iu;
 const RATIO_CONTEXT_RE = /(?:risk\s*[-/]?\s*(?:to\s*[-/]?\s*)?(?:reward|return)|reward\s*(?:[-/]?\s*to\s*[-/]?\s*risk|[-/]\s*risk)|risk\s*reward|ratio|R\s*\/\s*R|风险\s*(?:回报|收益)|回报比|收益比|比率|손익\s*비)/iu;
 
 function isRatioCandidate(segment: string, start: number, end: number): boolean {
-  for (const match of segment.matchAll(/\d+(?:\.\d+)?\s*([:：∶︓﹕꞉/／]|比|to)\s*\d+(?:\.\d+)?/gi)) {
+  for (const match of segment.matchAll(/(?<![A-Za-z.\d])\d+(?:\.\d+)?\s*([:：∶︓﹕꞉/／]|比|to)\s*\d+(?:\.\d+)?/gi)) {
     const matchStart = match.index ?? 0;
     const matchEnd = matchStart + match[0].length;
     if (start < matchStart || end > matchEnd) {
+      continue;
+    }
+
+    if (INDICATOR_PREFIX_RE.test(segment.slice(0, matchStart))) {
       continue;
     }
 
@@ -133,7 +216,7 @@ function isMovingAveragePeriod(segment: string, start: number, end: number): boo
       return false;
     }
     // Keep an explicitly labelled first price in "$48, 20-day ...".
-    if (start === matchStart && /(?:[$¥₩]|(?:buy|entry|price|take\s*profit|stop\s*-?\s*loss|理想买入|次优买入|买入价|买点|价格|止盈|止损)\s*[:：]?\s*)[^\d]*$/iu.test(prefix)) {
+    if (start === matchStart && /(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\b|(?:buy|entry|price|take\s*profit|stop\s*-?\s*loss|理想买入|次优买入|买入价|买点|价格|止盈|止损)\s*[:：]?\s*)[^\d]*$/iu.test(prefix)) {
       return false;
     }
     return true;
@@ -157,7 +240,7 @@ function isIndicatorThresholdCandidate(prefix: string): boolean {
 function isCurrentPriceCandidate(prefix: string): boolean {
   return CURRENT_PRICE_CONTEXT_RE.test(prefix)
     || CJK_CURRENT_PRICE_CONTEXT_RE.test(prefix)
-    || /(?:当前价(?:格)?|目前价(?:格)?|现价)\s*[:：]\s*(?:约|大约)?\s*(?:是|为|在)\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu.test(prefix)
+    || /(?:当前价(?:格)?|目前价(?:格)?|现价)\s*[:：]\s*(?:约|大约)?\s*(?:是|为|在)\s*(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu.test(prefix)
     || KOREAN_CURRENT_PRICE_CONTEXT_RE.test(prefix);
 }
 
@@ -205,9 +288,9 @@ export function parseStrategyPriceLevel(raw?: string | null): number | null {
   const cleaned = raw.replace(/(?<!\d)\d{1,2}，(?=\d{3}\b)/g, match => match.replace('，', ''))
     .replace(/，/g, '\uE000').normalize('NFKC')
     .replace(/(?<![\d.])\d{1,2},\d{3}(?!,\d{3})\b/g, match => match.replace(',', ''))
-    .replace(/(?<![\d.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*(?:[$¥₩]|USD|CNY|HKD|TWD|KRW|JPY|元|美元|美金|港元|港币|港幣|日元|新台币|新臺幣|円|원))/giu, match => match.replace(/,/g, ''))
+    .replace(/(?<![\d.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|AUD|USD|CNY|HKD|TWD|KRW|JPY|元|美元|美金|港元|港币|港幣|澳元|澳币|日元|新台币|新臺幣|円|원))/giu, match => match.replace(/,/g, ''))
     .replace(/\uE000/g, ',').trim();
-  const parenthesizedPrice = /^\(\s*(?:[¥$₩]\s*)?(\d+(?:\.\d+)?)(?:\s*[元円원])?\s*\)$/.exec(cleaned);
+  const parenthesizedPrice = /^\(\s*(?:(?:(?:HK|US|NT|AU|A)\$|[¥$₩]|AUD|USD|CNY|HKD|TWD|KRW|JPY)\s*)?(\d+(?:\.\d+)?)(?:\s*(?:AUD|USD|CNY|HKD|TWD|KRW|JPY|澳元|澳币|港元|港币|港幣|美元|美金|[元円원]))?\s*\)$/iu.exec(cleaned);
   // Report templates put indicator values and supporting conditions in parentheses.
   // Strip indicator annotations, but retain explicit prices in parentheses such as
   // "stop-loss: ($48)" or "止损位：跌破前低（48元）".
@@ -242,6 +325,25 @@ export function formatChartAxisPrice(value: number): string {
     return value.toFixed(2);
   }
   return value.toFixed(3);
+}
+
+/**
+ * Detail ticks use a much tighter domain than the overview. Choose decimal
+ * precision from that span (with headroom for the chart's five ticks), so
+ * distinct low-price ticks are not rounded to an identical label.
+ */
+export function formatChartDetailAxisPrice(value: number, domain: [number, number]): string {
+  if (!Number.isFinite(value)) return '';
+  const span = domain[1] - domain[0];
+  if (!Number.isFinite(span) || span <= 0) return formatChartAxisPrice(value);
+  const decimals = Math.max(0, Math.ceil(1 - Math.log10(span)));
+  if (decimals <= 12) return value.toFixed(decimals);
+  // Scientific notation needs enough significant digits for tight *relative*
+  // ranges too; a fixed precision can round several distinct ticks together.
+  if (value === 0) return '0';
+  const exponent = Math.floor(Math.log10(Math.abs(value)));
+  const significantDecimals = Math.min(16, Math.max(7, decimals + exponent));
+  return value.toExponential(significantDecimals);
 }
 
 export function formatChartDisplayPrice(value: number): string {

@@ -86,6 +86,9 @@ WEB_SETTINGS_HIDDEN_FROM_UI = {
     # CLI-only schedule-mode behavior (python main.py --schedule); the WebUI
     # runtime scheduler does not consult the startup dedup gate.
     "SCHEDULE_STARTUP_DEDUP",
+    # Backend-only opt-in for the A-share sentiment LLM narrative layer
+    # (issue #1939): manual API trigger, default off, no Web settings surface.
+    "MARKET_SENTIMENT_NARRATIVE_ENABLED",
 }
 
 _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
@@ -304,7 +307,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "LITELLM_MODEL": {
         "title": "Primary Model",
-        "description": "Primary model in provider/model format (e.g. gemini/gemini-3.6-flash, deepseek/deepseek-flash, anthropic/claude-sonnet-4-6). If empty, it is auto-inferred from available API keys or channel declarations.",
+        "description": "Primary model in provider/model format (e.g. gemini/gemini-4-hydrogen, deepseek/deepseek-flash, anthropic/claude-sonnet-5-5). If empty, it is auto-inferred from available API keys or channel declarations.",
         "category": "ai_model",
         "data_type": "string",
         "ui_control": "text",
@@ -318,7 +321,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.LITELLM_MODEL",
         "examples": [
             "LITELLM_MODEL=deepseek/deepseek-flash",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
             "LITELLM_MODEL=ollama/qwen3:8b",
         ],
         "docs": [
@@ -353,7 +356,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.AGENT_LITELLM_MODEL",
         "examples": [
             "AGENT_LITELLM_MODEL=deepseek/deepseek-v4-pro",
-            "AGENT_LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "AGENT_LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": [
             {
@@ -369,7 +372,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "LITELLM_FALLBACK_MODELS": {
         "title": "Fallback Models",
-        "description": "Comma-separated fallback models tried when the primary model fails (e.g. anthropic/claude-sonnet-4-6,openai/gpt-6.1-terra). Useful for cross-provider redundancy.",
+        "description": "Comma-separated fallback models tried when the primary model fails (e.g. anthropic/claude-sonnet-5-5,openai/gpt-6.1-terra). Useful for cross-provider redundancy.",
         "category": "ai_model",
         "data_type": "string",
         "ui_control": "text",
@@ -832,6 +835,20 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "options": [],
         "validation": {},
         "display_order": 15,
+    },
+    "HITHINK_FINANCE_API_KEY": {
+        "title": "HiThink Finance API Key",
+        "description": "Optional key for unadjusted historical daily bars of ordinary A-share stocks. HiThink uses fixed priority 100 and, with default priorities, runs after Tencent. A source priority above 100 runs after HiThink. Indices, ETFs, HK, and US routes stay unchanged. Existing bars from another source are not overwritten.",
+        "category": "data_source",
+        "data_type": "string",
+        "ui_control": "password",
+        "is_sensitive": True,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": None,
+        "options": [],
+        "validation": {},
+        "display_order": 25,
     },
     "TICKFLOW_PRIORITY": {
         "title": "TickFlow Daily K-line Priority",
@@ -1318,6 +1335,26 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         ],
         "warning_codes": ["cloud_deployments_may_disable"],
     },
+    "ENABLE_CHIP_ESTIMATE": {
+        "title": "Estimate chip distribution locally",
+        "description": "Requires chip distribution. If direct sources fail, query BaoStock daily bars and turnover for mainland Shanghai and Shenzhen shares. Estimates are labelled separately.",
+        "category": "data_source",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 9,
+        "help_key": "settings.data_source.ENABLE_CHIP_ESTIMATE",
+        "examples": ["ENABLE_CHIP_ESTIMATE=true"],
+        "docs": [{
+            "label": "完整指南：数据源配置",
+            "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#数据源配置",
+        }],
+    },
     "NEWS_MAX_AGE_DAYS": {
         "title": "News Max Age (Days)",
         "description": "Maximum age of news in days. Older articles are excluded from analysis context.",
@@ -1442,7 +1479,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "GEMINI_API_KEY=your_gemini_api_key",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": [
             {
@@ -1479,7 +1516,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "gemini-3.6-flash",
+        "default_value": "gemini-4-hydrogen",
         "options": [],
         "validation": {},
         "display_order": 20,
@@ -1529,7 +1566,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "examples": [
             "OPENAI_API_KEY=sk-xxxx",
             "OPENAI_BASE_URL=https://api.example.com/v1",
-            "LITELLM_MODEL=openai/gpt-6.1-sol",
+            "LITELLM_MODEL=openai/gpt-6.2-sol",
         ],
         "docs": [
             {
@@ -1596,7 +1633,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "gpt-6.1-sol",
+        "default_value": "gpt-6.2-sol",
         "options": [],
         "validation": {},
         "display_order": 60,
@@ -1645,7 +1682,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "ANTHROPIC_API_KEY=sk-ant-xxxx",
-            "LITELLM_MODEL=anthropic/claude-sonnet-4-6",
+            "LITELLM_MODEL=anthropic/claude-sonnet-5-5",
         ],
         "docs": [
             {
@@ -1675,14 +1712,14 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ANTHROPIC_MODEL": {
         "title": "Anthropic Model",
-        "description": "Claude 模型名称（如 claude-sonnet-4-6）。",
+        "description": "Claude 模型名称（如 claude-sonnet-5-5）。",
         "category": "ai_model",
         "data_type": "string",
         "ui_control": "text",
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "claude-sonnet-4-6",
+        "default_value": "claude-sonnet-5-5",
         "options": [],
         "validation": {},
         "display_order": 36,
@@ -1843,6 +1880,62 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "docs": [
             {
                 "label": "企业微信智能机器人回复消息文档",
+                "href": "https://developer.work.weixin.qq.com/document/path/101138",
+            },
+        ],
+        "warning_codes": ["restart_required"],
+    },
+    "WECOM_AIBOT_PUSH_ENABLED": {
+        "title": "WeCom AI Bot Push Channel",
+        "description": "Push analysis reports to the WeCom session set by WECOM_AIBOT_PUSH_CHAT_ID via the notification pipeline. Requires the long-connection mode (WECOM_AIBOT_ENABLED=true) and valid credentials; the target session must exist (the user must have messaged the bot before). Off by default.",
+        "category": "notification",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 40,
+        "help_key": "settings.notification.WECOM_AIBOT_PUSH_ENABLED",
+        "examples": [
+            "WECOM_AIBOT_PUSH_ENABLED=false",
+            "WECOM_AIBOT_PUSH_ENABLED=true",
+            "WECOM_AIBOT_PUSH_CHAT_ID=your_chat_id",
+        ],
+        "docs": [
+            {
+                "label": "完整指南：通知渠道配置",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#通知渠道详细配置",
+            },
+            {
+                "label": "企业微信智能机器人发送消息文档",
+                "href": "https://developer.work.weixin.qq.com/document/path/101138",
+            },
+        ],
+        "warning_codes": ["not_webhook_delivery", "restart_required"],
+    },
+    "WECOM_AIBOT_PUSH_CHAT_ID": {
+        "title": "WeCom AI Bot Push Chat ID",
+        "description": "Target session chatid for the WeCom AI Bot push channel: the user userid for single chats, or the group chatid for group chats. The target must have an existing conversation with the bot. Required when WECOM_AIBOT_PUSH_ENABLED=true.",
+        "category": "notification",
+        "data_type": "string",
+        "ui_control": "text",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": None,
+        "options": [],
+        "validation": {},
+        "display_order": 41,
+        "help_key": "settings.notification.WECOM_AIBOT_PUSH_CHAT_ID",
+        "examples": [
+            "WECOM_AIBOT_PUSH_CHAT_ID=your_chat_id",
+        ],
+        "docs": [
+            {
+                "label": "企业微信智能机器人发送消息文档",
                 "href": "https://developer.work.weixin.qq.com/document/path/101138",
             },
         ],
@@ -2711,7 +2804,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------
     "SERVERCHAN3_SENDKEY": {
         "title": "ServerChan3 SendKey",
-        "description": "Server酱3 SendKey for push notifications.",
+        "description": "ServerChan SendKey for push notifications (supports Max scx-, SC3 sctp, and Turbo SCT prefixes).",
         "category": "notification",
         "data_type": "string",
         "ui_control": "password",
@@ -4010,13 +4103,13 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "v1.1",
+        "default_value": "v1.2",
         "options": [],
         "validation": {},
         "display_order": 40,
         "help_key": "settings.backtest.BACKTEST_ENGINE_VERSION",
         "examples": [
-            "BACKTEST_ENGINE_VERSION=v1.1",
+            "BACKTEST_ENGINE_VERSION=v1.2",
         ],
         "docs": [
             {
@@ -4839,7 +4932,7 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "GEMINI_API_KEYS=your_gemini_key_1,your_gemini_key_2",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["secret_value", "comma_separated_keys"],
@@ -4847,8 +4940,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "GEMINI_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "GEMINI_MODEL=gemini-3.6-flash",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "GEMINI_MODEL=gemini-4-hydrogen",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],
@@ -4883,8 +4976,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "OPENAI_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "OPENAI_MODEL=gpt-6.1-sol",
-            "LITELLM_MODEL=openai/gpt-6.1-sol",
+            "OPENAI_MODEL=gpt-6.2-sol",
+            "LITELLM_MODEL=openai/gpt-6.2-sol",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],
@@ -4892,8 +4985,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "OPENAI_VISION_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "OPENAI_VISION_MODEL=gpt-6.1-sol",
-            "VISION_MODEL=openai/gpt-6.1-sol",
+            "OPENAI_VISION_MODEL=gpt-6.2-sol",
+            "VISION_MODEL=openai/gpt-6.2-sol",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],
@@ -4911,7 +5004,7 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "ANTHROPIC_API_KEYS=sk-ant-xxxx,sk-ant-yyyy",
-            "LITELLM_MODEL=anthropic/claude-sonnet-4-6",
+            "LITELLM_MODEL=anthropic/claude-sonnet-5-5",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["secret_value", "comma_separated_keys"],
@@ -4919,8 +5012,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "ANTHROPIC_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "ANTHROPIC_MODEL=claude-sonnet-4-6",
-            "LITELLM_MODEL=anthropic/claude-sonnet-4-6",
+            "ANTHROPIC_MODEL=claude-sonnet-5-5",
+            "LITELLM_MODEL=anthropic/claude-sonnet-5-5",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],
@@ -4959,6 +5052,14 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.data_source.TICKFLOW_API_KEY",
         "examples": [
             "TICKFLOW_API_KEY=your_tickflow_key",
+        ],
+        "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
+        "warning_codes": ["secret_value"],
+    },
+    "HITHINK_FINANCE_API_KEY": {
+        "help_key": "settings.data_source.HITHINK_FINANCE_API_KEY",
+        "examples": [
+            "HITHINK_FINANCE_API_KEY=your_hithink_key",
         ],
         "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
         "warning_codes": ["secret_value"],
@@ -5394,7 +5495,7 @@ def _infer_category(key: str) -> str:
             "NEWS_",
             "BIAS_",
         )
-    ) or key in ("ENABLE_REALTIME_QUOTE", "ENABLE_CHIP_DISTRIBUTION"):
+    ) or key in ("ENABLE_REALTIME_QUOTE", "ENABLE_CHIP_DISTRIBUTION", "ENABLE_CHIP_ESTIMATE"):
         return "data_source"
     if key.startswith((
         "WECHAT",

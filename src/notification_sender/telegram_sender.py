@@ -7,17 +7,23 @@ Telegram 发送提醒服务
 2. 通过 Telegram Bot API 发送 图片消息
 """
 import logging
-from typing import Optional
+from typing import Any, Optional
 import requests
 import time
 import re
 
 from src.config import Config
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 from src.formatters import (
     _custom_unit_to_index,
     escape_telegram_non_link_markdown_chars,
+    markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
     utf16_len,
+)
+from src.services.telegram_html_renderer import (
+    render_telegram_html_chunks,
+    strip_telegram_html_tags,
 )
 
 
@@ -50,6 +56,7 @@ class TelegramSender:
         chat_id: Optional[str] = None,
         message_thread_id: Optional[str] = None,
         timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
     ) -> bool:
         """
         推送消息到 Telegram 机器人
@@ -59,11 +66,12 @@ class TelegramSender:
         {
             "chat_id": "xxx",
             "text": "消息内容",
-            "parse_mode": "Markdown"
+            "parse_mode": "HTML" | "Markdown"
         }
 
         Args:
             content: 消息内容（Markdown 格式）
+            viewmodel: 可选结构化报告 ViewModel；提供时优先以 Telegram HTML 模式发送
 
         Returns:
             是否发送成功
@@ -90,7 +98,33 @@ class TelegramSender:
             # Telegram 消息最大长度 4096（按 UTF-16 code unit 计）
             max_length = 4096
 
-            sanitized_content = strip_hidden_markdown_metadata(content).strip()
+            # 优先使用结构化 ViewModel 渲染 Telegram HTML（支持 <blockquote expandable> 等原生能力）
+            if viewmodel is not None:
+                try:
+                    html_chunks = render_telegram_html_chunks(viewmodel, max_utf16=max_length)
+                except Exception as exc:
+                    logger.warning("Telegram HTML render failed, falling back to Markdown: %s", exc)
+                    html_chunks = []
+                if html_chunks:
+                    all_ok = True
+                    for idx, chunk in enumerate(html_chunks):
+                        ok = self._send_telegram_message(
+                            api_url,
+                            chat_id,
+                            chunk,
+                            message_thread_id,
+                            timeout_seconds=timeout_seconds,
+                            markdown_converted=True,
+                            parse_mode="HTML",
+                            plain_fallback_text=strip_telegram_html_tags(chunk),
+                        )
+                        if not ok:
+                            all_ok = False
+                        if idx < len(html_chunks) - 1:
+                            time.sleep(0.5)
+                    return all_ok
+
+            sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
             if not sanitized_content:
                 logger.warning("Telegram message content is empty, skipping")
                 return False
@@ -132,15 +166,22 @@ class TelegramSender:
         *,
         timeout_seconds: Optional[float] = None,
         markdown_converted: bool = False,
+        parse_mode: str = "Markdown",
+        plain_fallback_text: Optional[str] = None,
     ) -> bool:
         """Send a single Telegram message with exponential backoff retry (Fixes #287)"""
-        # Convert Markdown to Telegram-compatible format
-        telegram_text = text if markdown_converted else self._convert_to_telegram_markdown(text)
+        # Convert Markdown to Telegram-compatible format unless pre-formatted or HTML mode
+        telegram_text = (
+            text
+            if (markdown_converted or parse_mode == "HTML")
+            else self._convert_to_telegram_markdown(text)
+        )
+        fallback_text = plain_fallback_text if plain_fallback_text is not None else text
 
         payload = {
             "chat_id": chat_id,
             "text": telegram_text,
-            "parse_mode": "Markdown",
+            "parse_mode": parse_mode,
             "disable_web_page_preview": True
         }
 
@@ -154,12 +195,21 @@ class TelegramSender:
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
                 if attempt < max_retries:
                     delay = 2 ** attempt  # 2s, 4s
-                    logger.warning(f"Telegram request failed (attempt {attempt}/{max_retries}): {e}, "
-                                   f"retrying in {delay}s...")
+                    logger.warning(
+                        "Telegram request failed (attempt %d/%d): %s, retrying in %ss...",
+                        attempt,
+                        max_retries,
+                        sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+                        delay,
+                    )
                     time.sleep(delay)
                     continue
                 else:
-                    logger.error(f"Telegram request failed after {max_retries} attempts: {e}")
+                    logger.error(
+                        "Telegram request failed after %d attempts: %s",
+                        max_retries,
+                        sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+                    )
                     return False
 
             if response.status_code == 200:
@@ -171,9 +221,11 @@ class TelegramSender:
                     error_desc = result.get('description', 'unknown error')
                     logger.error(f"Telegram returned error: {error_desc}")
 
-                    # If Markdown parsing failed, fall back to plain text
+                    # If entity parsing failed, fall back to plain text
                     if self._should_fallback_to_plain_text(error_desc=error_desc):
-                        if self._send_plain_text_fallback(api_url, payload, text, timeout_seconds=timeout_seconds):
+                        if self._send_plain_text_fallback(
+                            api_url, payload, fallback_text, timeout_seconds=timeout_seconds
+                        ):
                             return True
 
                     return False
@@ -195,10 +247,15 @@ class TelegramSender:
                     time.sleep(delay)
                     continue
                 if self._should_fallback_to_plain_text(response_text=response.text):
-                    if self._send_plain_text_fallback(api_url, payload, text, timeout_seconds=timeout_seconds):
+                    if self._send_plain_text_fallback(
+                        api_url, payload, fallback_text, timeout_seconds=timeout_seconds
+                    ):
                         return True
                 logger.error(f"Telegram request failed: HTTP {response.status_code}")
-                logger.error(f"Response body: {response.text}")
+                logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
                 return False
 
         return False
@@ -222,7 +279,7 @@ class TelegramSender:
 
     @staticmethod
     def _should_fallback_to_plain_text(error_desc: str = "", response_text: str = "") -> bool:
-        """Detect Telegram Markdown parsing failures that should retry as plain text."""
+        """Detect Telegram Markdown/HTML parsing failures that should retry as plain text."""
         haystack = f"{error_desc}\n{response_text}".lower()
         markers = (
             "can't parse entities",
@@ -231,6 +288,8 @@ class TelegramSender:
             "parse entities",
             "parse_mode",
             "markdown",
+            "unsupported start tag",
+            "unexpected end tag",
         )
         return any(marker in haystack for marker in markers)
 
@@ -251,7 +310,10 @@ class TelegramSender:
         try:
             response = requests.post(api_url, json=plain_payload, timeout=timeout_seconds or 10)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            logger.error(f"Telegram plain-text fallback failed: {e}")
+            logger.error(
+                "Telegram plain-text fallback failed: %s",
+                sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+            )
             return False
 
         if response.status_code == 200:
@@ -259,7 +321,10 @@ class TelegramSender:
                 result = response.json()
             except ValueError:
                 logger.error("Telegram plain-text fallback failed: response is not valid JSON")
-                logger.error(f"Response body: {response.text}")
+                logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
                 return False
 
             if result.get('ok'):
@@ -267,11 +332,17 @@ class TelegramSender:
                 return True
 
             logger.error("Telegram plain-text fallback failed: Telegram API returned ok=false")
-            logger.error(f"Response body: {response.text}")
+            logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
             return False
 
         logger.error(f"Telegram plain-text fallback failed: HTTP {response.status_code}")
-        logger.error(f"Response body: {response.text}")
+        logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
         return False
 
     def _send_telegram_chunked(
@@ -380,10 +451,16 @@ class TelegramSender:
             if response.status_code == 200 and response.json().get('ok'):
                 logger.info("Telegram image sent successfully")
                 return True
-            logger.error("Telegram image send failed: %s", response.text[:200])
+            logger.error(
+                "Telegram image send failed: %s",
+                sanitize_webhook_log_text(api_url, response.text, response=response),
+            )
             return False
         except Exception as e:
-            logger.error("Telegram image send exception: %s", e)
+            logger.error(
+                "Telegram image send exception: %s",
+                sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+            )
             return False
 
     def _convert_to_telegram_markdown(self, text: str) -> str:
@@ -391,11 +468,15 @@ class TelegramSender:
         将标准 Markdown 转换为 Telegram 支持的格式
 
         Telegram Markdown 限制：
-        - 不支持 # 标题
+        - 不支持 # 标题或管道表格
         - 使用 *bold* 而非 **bold**
         - 使用 _italic_
         """
         result = strip_hidden_markdown_metadata(text)
+
+        # 压平 Markdown 管道表格为键值列表，同时保留 \n---\n 分段边界与代码块原文
+        if re.search(r'(?m)^\s*\|', result):
+            result = markdown_tables_to_key_value_rows(result, bullet="•")
 
         # 移除 # 标题标记（Telegram 不支持）
         result = re.sub(r'^#{1,6}\s+', '', result, flags=re.MULTILINE)

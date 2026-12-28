@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, desc, func, select
 
+from src.repositories._write_tx import finalize_detached_row, run_repo_write
+from src.repositories.backtest_repo import BacktestRepository
 from src.storage import (
+    AnalysisHistory,
     DatabaseManager,
     DecisionSignalFeedbackRecord,
     DecisionSignalOutcomeRecord,
@@ -42,6 +46,7 @@ class DecisionSignalOutcomeRepository:
         action: Optional[str] = None,
         source_type: Optional[str] = None,
         statuses: Optional[List[str]] = None,
+        max_created_at: Optional[datetime] = None,
         offset: int = 0,
         limit: int = 100,
     ) -> List[DecisionSignalRecord]:
@@ -60,6 +65,8 @@ class DecisionSignalOutcomeRepository:
             conditions.append(DecisionSignalRecord.source_type == source_type)
         if statuses:
             conditions.append(DecisionSignalRecord.status.in_(statuses))
+        if max_created_at is not None:
+            conditions.append(DecisionSignalRecord.created_at <= max_created_at)
         where_clause = and_(*conditions) if conditions else True
         with self.db.get_session() as session:
             rows = session.execute(
@@ -89,6 +96,33 @@ class DecisionSignalOutcomeRepository:
             ).scalars().all()
             return list(rows)
 
+    def list_linked_history_dates_for_reports(
+        self,
+        *,
+        report_ids: List[int],
+    ) -> Dict[int, Optional[date]]:
+        """Resolve BacktestRepository analysis dates for linked AnalysisHistory rows."""
+        unique_ids = sorted({int(rid) for rid in report_ids if rid is not None})
+        if not unique_ids:
+            return {}
+        resolved: Dict[int, Optional[date]] = {}
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(
+                    AnalysisHistory.id,
+                    AnalysisHistory.context_snapshot,
+                    AnalysisHistory.created_at,
+                ).where(AnalysisHistory.id.in_(unique_ids))
+            ).all()
+            for report_id, context_snapshot, created_at in rows:
+                analysis_date = BacktestRepository.parse_analysis_date_from_snapshot(
+                    context_snapshot
+                )
+                if analysis_date is None and created_at is not None:
+                    analysis_date = created_at.date()
+                resolved[int(report_id)] = analysis_date
+        return resolved
+
     def get_outcome(
         self,
         *,
@@ -108,8 +142,8 @@ class DecisionSignalOutcomeRepository:
             ).scalar_one_or_none()
 
     def upsert_outcome(self, fields: Dict[str, Any]) -> Tuple[DecisionSignalOutcomeRecord, bool]:
-        now = utc_naive_now()
-        with self.db.get_session() as session:
+        def _write(session: Any) -> Tuple[DecisionSignalOutcomeRecord, bool]:
+            now = utc_naive_now()
             existing = session.execute(
                 select(DecisionSignalOutcomeRecord)
                 .where(
@@ -122,18 +156,16 @@ class DecisionSignalOutcomeRepository:
             if existing is None:
                 row = DecisionSignalOutcomeRecord(**fields)
                 session.add(row)
-                session.commit()
-                session.refresh(row)
-                return row, True
+                return finalize_detached_row(session, row), True
 
             for key, value in fields.items():
                 if key in {"id", "created_at"}:
                     continue
                 setattr(existing, key, value)
             existing.updated_at = now
-            session.commit()
-            session.refresh(existing)
-            return existing, False
+            return finalize_detached_row(session, existing), False
+
+        return run_repo_write(self.db, "upsert_decision_signal_outcome", _write)
 
     def list_outcomes(
         self,
@@ -242,8 +274,8 @@ class DecisionSignalOutcomeRepository:
             return [str(code) for code in rows if code]
 
     def upsert_feedback(self, fields: Dict[str, Any]) -> DecisionSignalFeedbackRecord:
-        now = utc_naive_now()
-        with self.db.get_session() as session:
+        def _write(session: Any) -> DecisionSignalFeedbackRecord:
+            now = utc_naive_now()
             existing = session.execute(
                 select(DecisionSignalFeedbackRecord)
                 .where(DecisionSignalFeedbackRecord.signal_id == fields["signal_id"])
@@ -252,15 +284,13 @@ class DecisionSignalOutcomeRepository:
             if existing is None:
                 row = DecisionSignalFeedbackRecord(**fields)
                 session.add(row)
-                session.commit()
-                session.refresh(row)
-                return row
+                return finalize_detached_row(session, row)
 
             for key, value in fields.items():
                 if key in {"id", "created_at"}:
                     continue
                 setattr(existing, key, value)
             existing.updated_at = now
-            session.commit()
-            session.refresh(existing)
-            return existing
+            return finalize_detached_row(session, existing)
+
+        return run_repo_write(self.db, "upsert_decision_signal_feedback", _write)

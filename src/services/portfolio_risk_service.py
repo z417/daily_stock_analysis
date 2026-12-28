@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import date, timedelta
+from fractions import Fraction
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -59,6 +61,7 @@ class PortfolioRiskService:
             as_of=as_of_date,
             cost_method=cost_method,
             include_realtime=include_realtime,
+            unrounded_prices=True,
         )
 
         thresholds = {
@@ -209,6 +212,22 @@ class PortfolioRiskService:
                 })
         return positions
 
+    @staticmethod
+    def _has_later_close(row: Any) -> bool:
+        """A live snapshot can include a close beyond its server date, unlike a historical point."""
+        try:
+            payload = json.loads(row.payload or "{}")
+        except json.JSONDecodeError:
+            return True
+        positions = payload.get("positions", []) if isinstance(payload, dict) else None
+        if not isinstance(positions, list):
+            return True
+        cutoff = row.snapshot_date.isoformat()
+        return any(
+            isinstance(position, dict) and str(position.get("price_date") or "") > cutoff
+            for position in positions
+        )
+
     def _ensure_drawdown_snapshot_window(
         self,
         *,
@@ -235,6 +254,10 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
+        existing_rows = [
+            row for row in existing_rows
+            if row.snapshot_date == as_of_date or not self._has_later_close(row)
+        ]
         if account_id is not None:
             existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
             current_date = start_date
@@ -243,6 +266,7 @@ class PortfolioRiskService:
                     self.portfolio_service.get_portfolio_snapshot(
                         account_id=account_id,
                         as_of=current_date,
+                        snapshot_only=True,
                         cost_method=cost_method,
                         include_realtime=include_realtime,
                     )
@@ -260,6 +284,7 @@ class PortfolioRiskService:
                 self.portfolio_service.get_portfolio_snapshot(
                     account_id=None,
                     as_of=current_date,
+                    snapshot_only=True,
                     cost_method=cost_method,
                     include_realtime=include_realtime,
                 )
@@ -518,16 +543,47 @@ class PortfolioRiskService:
                 "fx_stale": False,
             }
 
-        grouped: Dict[str, float] = {}
-        stale_flag = False
+        evaluated_rows: List[Tuple[Any, str, float, float, bool, str]] = []
+        valid_fx_dates_by_currency: Dict[str, List[date]] = {}
         for row in rows:
-            key = row.snapshot_date.isoformat()
-            converted, stale, _ = self.portfolio_service.convert_amount(
-                amount=float(row.total_equity or 0.0),
-                from_currency=str(row.base_currency or "CNY"),
+            equity_val = float(row.total_equity or 0.0)
+            from_curr = str(row.base_currency or "CNY").strip().upper() or "CNY"
+            converted, stale, conv_method = self.portfolio_service.convert_amount(
+                amount=equity_val,
+                from_currency=from_curr,
                 to_currency="CNY",
                 as_of_date=row.snapshot_date,
             )
+            if conv_method not in ("fallback_1_to_1", "zero"):
+                valid_fx_dates_by_currency.setdefault(from_curr, []).append(row.snapshot_date)
+            evaluated_rows.append((row, from_curr, equity_val, converted, stale, conv_method))
+
+        for dates_list in valid_fx_dates_by_currency.values():
+            dates_list.sort()
+
+        grouped: Dict[str, float] = {}
+        stale_flag = False
+        for row, from_curr, equity_val, converted, stale, conv_method in evaluated_rows:
+            key = row.snapshot_date.isoformat()
+            if conv_method == "fallback_1_to_1" and row.snapshot_date < as_of_date:
+                # Backfill missing-FX prefix snapshots with the earliest subsequent
+                # snapshot date that has a valid cached FX quote (falling back to
+                # as_of_date only if no later snapshot row has a valid quote) so
+                # later FX appreciation cannot manufacture a phantom drawdown peak.
+                later_valid_dates = valid_fx_dates_by_currency.get(from_curr, ())
+                backfill_date = next(
+                    (candidate for candidate in later_valid_dates if candidate > row.snapshot_date),
+                    as_of_date,
+                )
+                backfill_converted, _, backfill_method = self.portfolio_service.convert_amount(
+                    amount=equity_val,
+                    from_currency=from_curr,
+                    to_currency="CNY",
+                    as_of_date=backfill_date,
+                )
+                if backfill_method != "fallback_1_to_1":
+                    converted = backfill_converted
+                    stale = True
             grouped[key] = grouped.get(key, 0.0) + converted
             stale_flag = stale_flag or stale or bool(row.fx_stale)
 
@@ -554,36 +610,41 @@ class PortfolioRiskService:
 
     @staticmethod
     def _build_stop_loss(snapshot: Dict[str, Any], thresholds: Dict[str, Any]) -> Dict[str, Any]:
-        stop_loss_pct = float(thresholds["stop_loss_alert_pct"])
-        near_ratio = float(thresholds["stop_loss_near_ratio"])
-        near_threshold = stop_loss_pct * near_ratio
+        # Compare exact ratios before rounding either the unit cost or the loss.
+        stop_loss_pct = Fraction(str(thresholds["stop_loss_alert_pct"]))
+        near_threshold = stop_loss_pct * Fraction(str(thresholds["stop_loss_near_ratio"]))
 
         warnings: List[Dict[str, Any]] = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
-                avg_cost = float(pos.get("avg_cost", 0.0) or 0.0)
+                avg_cost = pos.get("avg_cost") or 0
+                cost = avg_cost if isinstance(avg_cost, Fraction) else Fraction(str(avg_cost))
                 last_price = float(pos.get("last_price", 0.0) or 0.0)
-                if avg_cost <= 0:
+                if cost <= 0:
                     continue
-                loss_pct = max(0.0, (avg_cost - last_price) / avg_cost * 100.0)
+                loss_pct = max(Fraction(0), (cost - Fraction(str(last_price))) * 100 / cost)
                 if loss_pct < near_threshold:
                     continue
                 warnings.append(
                     {
                         "account_id": account.get("account_id"),
                         "symbol": pos.get("symbol"),
-                        "avg_cost": round(avg_cost, 8),
+                        "avg_cost": round(float(cost), 8),
                         "last_price": round(last_price, 8),
-                        "loss_pct": round(loss_pct, 4),
-                        "near_threshold_pct": round(near_threshold, 4),
-                        "is_triggered": bool(loss_pct >= stop_loss_pct),
+                        "loss_pct": loss_pct,
+                        "near_threshold_pct": round(float(near_threshold), 4),
+                        "is_triggered": loss_pct >= stop_loss_pct,
                     }
                 )
 
+        # Rank before rounding so a tied display value cannot displace a breach.
         warnings.sort(key=lambda item: item["loss_pct"], reverse=True)
+        items = warnings[:20]
+        for item in items:
+            item["loss_pct"] = round(float(item["loss_pct"]), 4)
         return {
             "near_alert": len(warnings) > 0,
             "triggered_count": sum(1 for item in warnings if item["is_triggered"]),
             "near_count": len(warnings),
-            "items": warnings[:20],
+            "items": items,
         }

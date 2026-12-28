@@ -70,10 +70,21 @@ For English contributors: please fill in English.
 
 </details>
 
+## AI Usage & Human Review
+
+ZhuLinsen 本人创建的 PR 免勾选和超时关闭。其他作者请在真人核验后勾选下方必填项。未勾选不能合入，标记 `needs-human-review` 满 7 天仍未补齐会自动关闭，草稿同样适用。
+PRs opened by ZhuLinsen are exempt from the checkbox and automatic closure. Other authors must check the box after personally reviewing the diff. Missing declarations block merging. PRs, including drafts, close automatically after 7 days with the `needs-human-review` label.
+
+<!-- 参考 docs/CONTRIBUTING.md / docs/CONTRIBUTING_EN.md：欢迎 AI 辅助，但须由真人逐行核验，不接受未经人工审查的纯 AI 自动提交或商业推广 PR。 -->
+
+- [ ] 未使用 AI / No AI assistance used
+- [ ] 使用了 AI 辅助（简述工具与范围 / briefly note tool & scope）：
+- [ ] **真人核验（必填 / Required）**：我已逐行阅读并理解本次全部 `git diff`，能独立解释改动并承担维护责任；本 PR 非无人审查的纯 AI 自动提交，不含第三方商业推广/引流链接
+
 ## Checklist
 
 - [ ] PR 描述与实际 `git diff` 完全一致
 - [ ] 已说明行为变化与配置/API/UI/报告/通知影响面
-- [ ] 已提供可复现的验证命令与当前 Head CI 结论
+- [ ] 已提供可复现的验证命令与当前 Head CI 结论（外部接口/券商格式/UI 改动已做真实样本或真实运行验证，未验证项已注明）
 - [ ] 若修改报告/通知/Web UI，已附截图或可复现替代可视证据，且未将临时截图提交入库
-- [ ] 若涉及用户可见变更，已同步相关 `docs/*.md`
+- [ ] 若涉及用户可见契约、配置项或部署步骤变更，已同步相关文档（常规小 bugfix 无需修改 `docs/full-guide.md`）

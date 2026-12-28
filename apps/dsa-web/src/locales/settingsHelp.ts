@@ -103,7 +103,7 @@ const settingsHelpZhCN: SettingsHelpMap = {
   'settings.ai_model.LITELLM_MODEL': {
     title: '主模型',
     summary: '指定普通分析流程默认使用的 LLM 模型。',
-    usage: '推荐使用 provider/model 格式，例如 deepseek/deepseek-flash、gemini/gemini-3.6-flash 或 ollama/qwen3:8b。',
+    usage: '推荐使用 provider/model 格式，例如 deepseek/deepseek-flash、gemini/gemini-4-hydrogen 或 ollama/qwen3:8b。',
     valueNotes: [
       '系统配置优先级为 LITELLM_CONFIG > LLM_CHANNELS > legacy provider keys。',
       '如果留空，系统会尝试根据已配置的 API Key 或渠道声明自动推断。',
@@ -308,6 +308,14 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响 A 股日线回退链、实时行情、股票名称/列表与大盘复盘数据覆盖度。'],
     notes: ['不要在 issue、日志或截图中暴露真实 Key。'],
   },
+  'settings.data_source.HITHINK_FINANCE_API_KEY': {
+    title: 'HiThink Finance API Key',
+    summary: '可选。固定优先级 100，补普通 A 股股票的不复权历史日 K。默认排在腾讯之后。',
+    usage: '填入 HiThink 的 API Key。未配置时不注册该数据源，分析流程保持原样。',
+    valueNotes: ['没有优先级、复权或批量开关。复权固定为不复权。其他源优先级大于 100 时会排到 HiThink 前面。'],
+    impact: ['只影响普通 A 股股票日 K。指数、ETF、港股和美股仍走原路由，也不提供实时行情。不覆盖库里已有的其他来源日线。'],
+    notes: ['不要在 issue、日志或截图中暴露真实 Key。'],
+  },
   'settings.data_source.MX_APIKEY': {
     title: '妙想（MX_API）API Key',
     summary: '用于启用妙想补充数据源：东财公开接口失败或被限流时，兜底获取筹码分布与个股资金流。',
@@ -430,6 +438,14 @@ const settingsHelpZhCN: SettingsHelpMap = {
     valueNotes: ['禁用公开实例自动发现后，只会使用这里配置的实例。'],
     impact: ['影响无商业搜索 Key 时的新闻和网页搜索兜底能力。'],
     notes: ['公共实例稳定性不可控，生产环境建议使用自建或可信实例。'],
+  },
+  'settings.data_source.ENABLE_CHIP_ESTIMATE': {
+    title: '允许本地估算筹码',
+    summary: '当直接筹码来源全部不可用时，按 BaoStock 日线和换手率估算成本分布。',
+    usage: '需开启筹码分布分析，适用于沪深 A 股。',
+    valueNotes: ['默认关闭。启用后仅在需要估算时补查历史日线。'],
+    impact: ['报告标注本地估算、来源及交易日，数据不足时保留缺失。'],
+    notes: ['估算无法还原真实持仓。'],
   },
   'settings.data_source.ENABLE_CHIP_DISTRIBUTION': {
     title: '筹码分布分析',
@@ -603,6 +619,34 @@ const settingsHelpZhCN: SettingsHelpMap = {
     ],
     impact: ['仅影响企微智能机器人的回复呈现形式，不影响命令处理逻辑。'],
     notes: ['官方限制：stream 消息需在 10 分钟内 finish。'],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_ENABLED': {
+    title: '企微智能机器人主动推送',
+    summary: '启用分析报告经通知体系主动推送到企微会话（Issue #755 Phase 2），默认关闭。',
+    usage: '先开启 WECOM_AIBOT_ENABLED 并配置 BOT_ID/SECRET，再设置 WECOM_AIBOT_PUSH_CHAT_ID，最后开启本开关。',
+    valueNotes: [
+      'false（默认）：不主动推送；对话式命令回复不受影响。',
+      'true：个股/日报等报告通知会额外推送到 WECOM_AIBOT_PUSH_CHAT_ID 指定会话。',
+    ],
+    impact: [
+      '在通知渠道链路中新增企微智能机器人推送渠道（可参与 NOTIFICATION_*_CHANNELS 路由）。',
+      '依赖长连接客户端运行；CLI/定时模式下首次推送时会自动拉起后台客户端。',
+    ],
+    notes: [
+      '目标会话须先与机器人建过会话（用户先发过消息），否则服务端会拒绝推送。',
+      '开启后需重启相关服务进程生效。',
+    ],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_CHAT_ID': {
+    title: '企微智能机器人推送目标会话',
+    summary: '主动推送渠道的目标会话 chatid；单聊填用户 userid，群聊填群 ID。',
+    usage: '从机器人收到消息的回调里获取 chatid 填入 WECOM_AIBOT_PUSH_CHAT_ID；WECOM_AIBOT_PUSH_ENABLED=true 时必填。',
+    valueNotes: [
+      '单聊会话：填用户的 userid（官方协议：单聊推送 chatid 即 userid）。',
+      '群聊会话：填群的 chatid。',
+    ],
+    impact: ['决定分析报告推送的目的地；为空时推送渠道不会激活。'],
+    notes: ['非超管创建的机器人收到的 userid 为密文，需原样透传，属官方协议限制。'],
   },
   'settings.notification.DINGTALK_WEBHOOK_URL': {
     title: '钉钉群机器人 Webhook',
@@ -1470,7 +1514,7 @@ const settingsHelpEnUS: SettingsHelpMap = {
   'settings.ai_model.LITELLM_MODEL': {
     title: 'Primary Model',
     summary: 'Selects the default LLM model for regular analysis flows.',
-    usage: 'Use provider/model format, such as deepseek/deepseek-flash, gemini/gemini-3.6-flash, or ollama/qwen3:8b.',
+    usage: 'Use provider/model format, such as deepseek/deepseek-flash, gemini/gemini-4-hydrogen, or ollama/qwen3:8b.',
     valueNotes: [
       'Runtime priority is LITELLM_CONFIG > LLM_CHANNELS > legacy provider keys.',
       'When empty, the system tries to infer a model from available API keys or channels.',
@@ -1653,6 +1697,14 @@ const settingsHelpEnUS: SettingsHelpMap = {
     impact: ['Affects A-share daily-data fallback, realtime quotes, stock list/name lookup, and market-review coverage.'],
     notes: ['Do not expose real keys in issues, logs, or screenshots.'],
   },
+  'settings.data_source.HITHINK_FINANCE_API_KEY': {
+    title: 'HiThink Finance API Key',
+    summary: 'Optional unadjusted A-share daily bars at fixed priority 100. With default priorities it runs after Tencent.',
+    usage: 'Paste a HiThink API key. When it is empty, the source is not registered and the analysis flow stays unchanged.',
+    valueNotes: ['There is no priority, adjustment, or batch switch. Adjustment is fixed to none. A source priority above 100 runs after HiThink.'],
+    impact: ['Affects ordinary A-share stock daily bars only. Indices, ETFs, HK, and US routes stay unchanged, and there is no realtime quote. Existing bars from another source are not overwritten.'],
+    notes: ['Do not expose the real key in issues, logs, or screenshots.'],
+  },
   'settings.data_source.MX_APIKEY': {
     title: 'MiaoXiang (MX_API) API Key',
     summary: 'Enables the MiaoXiang supplementary provider: fills chip distribution and per-stock capital flow when public eastmoney endpoints fail or are rate-limited.',
@@ -1772,6 +1824,14 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['When public discovery is disabled, only these instances are used.'],
     impact: ['Affects fallback web search when commercial search keys are absent.'],
     notes: ['For production, prefer self-hosted or trusted instances over public ones.'],
+  },
+  'settings.data_source.ENABLE_CHIP_ESTIMATE': {
+    title: 'Estimate chip distribution locally',
+    summary: 'Estimate costs from BaoStock daily bars and turnover when direct sources fail.',
+    usage: 'Requires chip distribution. Applies to Shanghai and Shenzhen A shares.',
+    valueNotes: ['Off by default. Requests additional price history only for the fallback.'],
+    impact: ['Reports include the estimate label, source and trading date. Inadequate data stays missing.'],
+    notes: ['Actual holdings cannot be inferred.'],
   },
   'settings.data_source.ENABLE_CHIP_DISTRIBUTION': {
     title: 'Chip Distribution',
@@ -1943,6 +2003,34 @@ const settingsHelpEnUS: SettingsHelpMap = {
     ],
     impact: ['Only affects how WeCom AI bot replies are presented; command handling is unchanged.'],
     notes: ['Official constraint: a stream message must finish within 10 minutes.'],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_ENABLED': {
+    title: 'WeCom AI Bot Push Channel',
+    summary: 'Push analysis reports to a WeCom session through the notification pipeline (Issue #755 Phase 2); off by default.',
+    usage: 'Enable WECOM_AIBOT_ENABLED with BOT_ID/SECRET first, set WECOM_AIBOT_PUSH_CHAT_ID, then turn on this switch.',
+    valueNotes: [
+      'false (default): no proactive push; conversational command replies are unaffected.',
+      'true: stock/daily report notifications are additionally pushed to the session set by WECOM_AIBOT_PUSH_CHAT_ID.',
+    ],
+    impact: [
+      'Adds the WeCom AI Bot push channel to the notification pipeline (routable via NOTIFICATION_*_CHANNELS).',
+      'Depends on the long-connection client; in CLI/scheduler mode the background client is lazy-started on first push.',
+    ],
+    notes: [
+      'The target session must exist (the user must have messaged the bot before), otherwise the server rejects the push.',
+      'Restart the relevant service process after saving.',
+    ],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_CHAT_ID': {
+    title: 'WeCom AI Bot Push Chat ID',
+    summary: 'Target session chatid for the push channel: the user userid for single chats, or the group chatid for group chats.',
+    usage: 'Copy the chatid from a bot callback frame into WECOM_AIBOT_PUSH_CHAT_ID; required when WECOM_AIBOT_PUSH_ENABLED=true.',
+    valueNotes: [
+      'Single chat: fill in the user userid (official protocol: single-chat pushes use the userid as chatid).',
+      'Group chat: fill in the group chatid.',
+    ],
+    impact: ['Decides where report pushes land; the push channel stays inactive while empty.'],
+    notes: ['For non-super-admin bots the userid arrives encrypted and must be passed through as-is (official protocol limit).'],
   },
   'settings.notification.DINGTALK_WEBHOOK_URL': {
     title: 'DingTalk Group Bot Webhook',

@@ -11,7 +11,8 @@ from datetime import datetime
 import requests
 
 from src.config import Config
-from src.formatters import markdown_to_plain_text
+from src.formatters import chunk_content_by_max_words, markdown_to_plain_text
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -147,7 +148,12 @@ class PushoverSender:
                     return False
             else:
                 logger.error(f"Pushover request failed: HTTP {response.status_code}")
-                logger.debug(f"Response body: {response.text}")
+                logger.debug(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(
+                        api_url, response.text, response=response, extra_secrets=(api_token, user_key), max_len=300
+                    ),
+                )
                 return False
                 
         except Exception as e:
@@ -194,6 +200,20 @@ class PushoverSender:
             else:
                 # 第一个元素，不需要分隔符
                 new_length = len(section)
+
+            # 单个 section 本身超长（一只股票的完整分析常超过 1024 字符），
+            # 原样发送会被 Pushover 以 HTTP 400 拒收，需再切分
+            if len(section) > max_length:
+                if current_chunk:
+                    chunks.append(separator.join(current_chunk))
+                    current_chunk = []
+                    current_length = 0
+                chunks.extend(
+                    part
+                    for part in chunk_content_by_max_words(section, max_length, special_char_len=1)
+                    if part.strip()
+                )
+                continue
             
             if new_length > max_length:
                 if current_chunk:

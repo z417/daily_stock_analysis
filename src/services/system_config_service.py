@@ -32,6 +32,7 @@ from src.config import (
     channel_requires_explicit_base_url,
     find_incompatible_llm_channel_models,
     find_llm_channel_surface_conflicts,
+    derive_default_litellm_fallback_models,
     get_explicit_llm_channel_model_provider,
     get_recognized_llm_model_providers,
     get_configured_llm_models,
@@ -44,6 +45,7 @@ from src.config import (
     parse_env_bool,
     parse_env_int,
     resolve_news_window_days,
+    resolve_llm_channel_azure_auth_provider,
     resolve_llm_channel_base_url,
     resolve_llm_channel_models,
     resolve_llm_channel_api_keys,
@@ -51,6 +53,11 @@ from src.config import (
     resolve_llm_channel_protocol,
     route_discovered_llm_model,
     setup_env,
+)
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    RESERVED_RUNTIME_ENV_KEYS,
+    VALID_ENV_KEY_RE,
 )
 from src.llm.hermes import (
     HERMES_DEFAULT_BASE_URL,
@@ -85,9 +92,17 @@ from src.llm.backend_registry import (
     LITELLM_BACKEND_ID,
     normalize_backend_id,
 )
+from src.llm.bedrock_wire import MANTLE_BASE
 from src.llm.generation_params import apply_litellm_generation_params
 from src.llm.local_cli_backend import resolve_local_cli_preset
-from src.llm.native_types import is_benign_header_value, is_waf_or_html_block
+from src.llm.native_resolve import BEDROCK_PROVIDERS, Unsupported, resolve_deployment, scoped_env_mapping
+from src.llm.native_types import (
+    NativeAPIError,
+    NativeTimeoutError,
+    has_header_case_insensitive,
+    is_benign_header_value,
+    is_waf_or_html_block,
+)
 from src.llm.response_content import strip_leading_think_wrapper
 from src.llm.transport import dispatch_completion, reset_transport_cache
 from src.notification_contracts import (
@@ -195,6 +210,10 @@ class SystemConfigService:
     """Service layer for reading, validating, and updating runtime configuration."""
 
     _GENERATION_BACKEND_STATUS_EXACT_KEYS = {
+        "BEDROCK_USE_AWS_CREDENTIALS",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_BEARER_TOKEN_BEDROCK",
         "GENERATION_BACKEND",
         "GENERATION_FALLBACK_BACKEND",
         "GENERATION_BACKEND_TIMEOUT_SECONDS",
@@ -285,10 +304,12 @@ class SystemConfigService:
         }
     }
     _SERVER_MASKED_CONFIG_KEYS: Set[str] = {
+        "AWS_BEARER_TOKEN_BEDROCK",
         "LLM_HERMES_API_KEY",
         "LLM_HERMES_API_KEYS",
         "LLM_HERMES_EXTRA_HEADERS",
         "LLM_USAGE_HMAC_SECRET",
+        "IBKR_FLEX_TOKEN",
     }
     _NOTIFICATION_TEST_CHANNELS: Tuple[str, ...] = (
         "wechat",
@@ -305,6 +326,7 @@ class SystemConfigService:
         "discord",
         "slack",
         "astrbot",
+        "wecom_aibot",
     )
     _NOTIFICATION_TEST_KEY_MAP: Dict[str, Tuple[str, str]] = {
         "WECHAT_WEBHOOK_URL": ("wechat_webhook_url", "string"),
@@ -352,6 +374,12 @@ class SystemConfigService:
         "SLACK_CHANNEL_ID": ("slack_channel_id", "string"),
         "ASTRBOT_URL": ("astrbot_url", "string"),
         "ASTRBOT_TOKEN": ("astrbot_token", "string"),
+        "WECOM_AIBOT_ENABLED": ("wecom_aibot_enabled", "bool"),
+        "WECOM_AIBOT_BOT_ID": ("wecom_aibot_bot_id", "string"),
+        "WECOM_AIBOT_SECRET": ("wecom_aibot_secret", "string"),
+        "WECOM_AIBOT_REPLY_STREAM": ("wecom_aibot_reply_stream", "bool"),
+        "WECOM_AIBOT_PUSH_ENABLED": ("wecom_aibot_push_enabled", "bool"),
+        "WECOM_AIBOT_PUSH_CHAT_ID": ("wecom_aibot_push_chat_id", "string"),
     }
     _NOTIFICATION_REQUIRED_KEY_GROUPS: Dict[str, Tuple[Tuple[str, ...], ...]] = {
         "wechat": (("WECHAT_WEBHOOK_URL",),),
@@ -368,6 +396,7 @@ class SystemConfigService:
         "discord": (("DISCORD_WEBHOOK_URL",), ("DISCORD_BOT_TOKEN", "DISCORD_MAIN_CHANNEL_ID"), ("DISCORD_BOT_TOKEN", "DISCORD_CHANNEL_ID")),
         "slack": (("SLACK_WEBHOOK_URL",), ("SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID")),
         "astrbot": (("ASTRBOT_URL",),),
+        "wecom_aibot": (("WECOM_AIBOT_BOT_ID", "WECOM_AIBOT_SECRET", "WECOM_AIBOT_PUSH_CHAT_ID"),),
     }
     _NOTIFICATION_TEST_TARGET_KEYS: Dict[str, Tuple[str, ...]] = {
         "wechat": ("WECHAT_WEBHOOK_URL",),
@@ -384,6 +413,7 @@ class SystemConfigService:
         "discord": ("DISCORD_WEBHOOK_URL", "DISCORD_MAIN_CHANNEL_ID", "DISCORD_CHANNEL_ID"),
         "slack": ("SLACK_WEBHOOK_URL", "SLACK_CHANNEL_ID"),
         "astrbot": ("ASTRBOT_URL",),
+        "wecom_aibot": ("WECOM_AIBOT_PUSH_CHAT_ID", "WECOM_AIBOT_BOT_ID"),
     }
 
     def __init__(self, manager: Optional[ConfigManager] = None, runtime_scheduler: Optional[Any] = None):
@@ -538,21 +568,53 @@ class SystemConfigService:
 
         return cls._build_display_config_map(runtime_map)
 
+    @classmethod
+    def _merge_runtime_and_saved_config_map(
+        cls,
+        saved_config_map: Dict[str, str],
+        runtime_config_map: Dict[str, str],
+    ) -> Dict[str, str]:
+        """Merge persisted `.env` values with process environment values to match runtime `Config` precedence.
+
+        At runtime:
+        - `STOCK_LIST` follows the shared watchlist/batch refresh contract:
+          non-empty persisted `.env` wins, falling back to `os.environ` only
+          when `.env` has no non-empty `STOCK_LIST`.
+        - Other keys in `Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS` prefer
+          `.env` unless `Config` captured an explicit bootstrap process-env
+          override.
+        - All remaining keys follow `os.environ > .env` on cold start
+          (`load_dotenv(override=False)`), and after an in-process WebUI save
+          (`setup_env(override=True)`), `os.environ` is synchronized with `.env`.
+        """
+        merged: Dict[str, str] = dict(saved_config_map)
+        for key, runtime_value in runtime_config_map.items():
+            if key == "STOCK_LIST":
+                if not (saved_config_map.get("STOCK_LIST") or "").strip():
+                    merged[key] = runtime_value
+            elif key in Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS:
+                if key not in saved_config_map or Config.has_captured_bootstrap_runtime_env_override(key):
+                    merged[key] = runtime_value
+            else:
+                merged[key] = runtime_value
+        return merged
+
     def get_config(self, include_schema: bool = True, mask_token: str = "******") -> Dict[str, Any]:
         """Return display config values with mask metadata for server-masked fields."""
         with self._manager.locked():
             config_version = self._manager.get_config_version()
             saved_config_map = self._build_display_config_map(self._manager.read_config_map())
+            bare_env_keys = self._manager.read_bare_keys()
             runtime_config_map = self._build_runtime_display_config_map(saved_config_map)
             updated_at = self._manager.get_updated_at()
-        config_map = {
-            **runtime_config_map,
-            **saved_config_map,
-        }
+        config_map = self._merge_runtime_and_saved_config_map(
+            saved_config_map,
+            runtime_config_map,
+        )
         registered_keys = set(get_registered_field_keys())
-        all_keys = set(config_map.keys()) | registered_keys
+        all_keys = (set(config_map.keys()) | registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
         if include_schema:
-            all_keys = self._get_schema_config_keys(config_map, registered_keys)
+            all_keys = self._get_schema_config_keys(config_map, registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
 
         category_orders = {
             item["category"]: item["display_order"]
@@ -566,12 +628,29 @@ class SystemConfigService:
 
         items: List[Dict[str, Any]] = []
         for key in all_keys:
-            raw_value_exists = key in saved_config_map
             raw_value = config_map.get(key, "")
+            is_saved_in_file = key in saved_config_map
+            is_runtime_override = key in runtime_config_map and (
+                (is_saved_in_file and raw_value != saved_config_map.get(key))
+                or (not is_saved_in_file and key in bare_env_keys)
+            )
+            raw_value_exists = is_saved_in_file and not is_runtime_override
             field_schema = schema_by_key[key]
-            display_value = self._resolve_display_value(raw_value, field_schema, raw_value_exists)
+            display_value = self._resolve_display_value(
+                raw_value,
+                field_schema,
+                raw_value_exists or is_runtime_override,
+            )
+            is_sensitive_field = (
+                bool(field_schema.get("is_sensitive", False))
+                or field_schema.get("ui_control") == "password"
+                or self._is_extra_headers_key(key)
+            )
             is_masked = False
-            if key in self._SERVER_MASKED_CONFIG_KEYS and display_value:
+            if (
+                key in self._SERVER_MASKED_CONFIG_KEYS
+                or (is_runtime_override and is_sensitive_field)
+            ) and display_value:
                 display_value = mask_token
                 is_masked = True
             item: Dict[str, Any] = {
@@ -788,11 +867,13 @@ class SystemConfigService:
             effective_map=effective_map,
             validation_issues=issues,
         )
-        return service.smoke_test(
-            backend_id=backend_id,
-            mode=mode,
-            timeout_seconds=timeout_seconds,
-        )
+        # Keep the draft local to this request, including analyzer construction.
+        with scoped_env_mapping({**os.environ, **effective_map}):
+            return service.smoke_test(
+                backend_id=backend_id,
+                mode=mode,
+                timeout_seconds=timeout_seconds,
+            )
 
     def get_agent_backend_status(self) -> Dict[str, Any]:
         """Return cheap Agent Chat backend status for saved/runtime config."""
@@ -817,16 +898,17 @@ class SystemConfigService:
 
     def export_env(self) -> Dict[str, Any]:
         """Return the raw active `.env` content for backup."""
-        if self._manager.env_path.exists():
-            content = self._manager.env_path.read_text(encoding="utf-8")
-        else:
-            content = ""
+        with self._manager.locked():
+            if self._manager.env_path.exists():
+                content = self._manager.env_path.read_text(encoding="utf-8")
+            else:
+                content = ""
 
-        return {
-            "content": content,
-            "config_version": self._manager.get_config_version(),
-            "updated_at": self._manager.get_updated_at(),
-        }
+            return {
+                "content": content,
+                "config_version": self._manager.get_config_version(),
+                "updated_at": self._manager.get_updated_at(),
+            }
 
     def export_desktop_env(self) -> Dict[str, Any]:
         """Return the raw active `.env` content for desktop backup compatibility."""
@@ -1455,8 +1537,30 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
+        azure_provider = (
+            resolve_llm_channel_azure_auth_provider(resolved_protocol, base_url, models=existing_models)
+            if not selected_api_key else None
+        )
+        azure_token = ""
         try:
             started_at = time.perf_counter()
+            request_timeout = max(5.0, float(timeout_seconds))
+            request_options: Dict[str, Any] = {}
+            if azure_provider and not any(
+                has_header_case_insensitive(request_headers, name) for name in ("authorization", "api-key")
+            ):
+                from src.llm.azure_auth import apply_azure_default_credential
+
+                apply_azure_default_credential(
+                    request_headers, url=models_url, provider=azure_provider, timeout=request_timeout,
+                )
+                azure_token = request_headers["Authorization"].removeprefix("Bearer ")
+                redaction_values.update(self._build_redaction_values(azure_token))
+                request_timeout -= time.perf_counter() - started_at
+                if request_timeout <= 0:
+                    raise NativeTimeoutError("Azure model discovery timed out", provider=azure_provider)
+                # Keep requests from replacing the Entra header with netrc credentials.
+                request_options["auth"] = lambda request: request
             if is_reserved_hermes_name(channel_name):
                 session = requests.Session()
                 session.trust_env = False
@@ -1464,7 +1568,7 @@ class SystemConfigService:
                     response = session.get(
                         models_url,
                         headers=request_headers,
-                        timeout=max(5.0, float(timeout_seconds)),
+                        timeout=request_timeout,
                         allow_redirects=False,
                     )
                 finally:
@@ -1473,11 +1577,12 @@ class SystemConfigService:
                 response = requests.get(
                     models_url,
                     headers=request_headers,
-                    timeout=max(5.0, float(timeout_seconds)),
+                    timeout=request_timeout,
                     allow_redirects=False,
+                    **request_options,
                 )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-        except requests.RequestException as exc:
+        except (requests.RequestException, NativeAPIError) as exc:
             logger.warning(
                 "LLM channel model discovery failed for %s: %s",
                 channel_name,
@@ -1573,10 +1678,14 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
-        models = [
-            route_discovered_llm_model(model_id, base_url)
-            for model_id in self._extract_discovered_llm_models(payload)
-        ]
+        model_ids = self._extract_discovered_llm_models(payload)
+        if azure_provider:
+            models = [
+                f"{azure_provider}/{model_id}" for model_id in model_ids
+                if not azure_token or azure_token not in model_id
+            ]
+        else:
+            models = [route_discovered_llm_model(model_id, base_url) for model_id in model_ids]
         if not models:
             return self._build_llm_channel_result(
                 success=False,
@@ -1782,26 +1891,34 @@ class SystemConfigService:
                     ),
                     redaction_values=redaction_values,
                 )
-        # P1-4: Detect gateway-required AWS routes (bedrock/*, sagemaker/*) BEFORE generic
-        # missing_api_key validation so keyless IAM channel tests surface gateway_required.
+        # Unsaved channel tests cannot use the server's AWS credentials.
         from src.llm.native_resolve import GATEWAY_REQUIRED_PROVIDERS
 
+        gateway_only = GATEWAY_REQUIRED_PROVIDERS
+        if not api_key:
+            gateway_only = gateway_only | BEDROCK_PROVIDERS
         gateway_provider = ""
         norm_proto_for_gw = (protocol or "").strip().lower()
-        if norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS:
+        if norm_proto_for_gw in gateway_only:
             gateway_provider = norm_proto_for_gw
         else:
             for raw_m in raw_models:
                 if "/" in str(raw_m or ""):
                     m_pref = str(raw_m).split("/", 1)[0].strip().lower()
-                    if m_pref in GATEWAY_REQUIRED_PROVIDERS:
+                    if m_pref in gateway_only:
                         gateway_provider = m_pref
                         break
-        if gateway_provider and (norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS or not base_url.strip()):
-            gw_msg = (
-                f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway "
-                "(no built-in AWS IAM SigV4). Configure an OpenAI-compatible endpoint/relay via LLM_CHANNELS=custom."
-            )
+        if gateway_provider and (norm_proto_for_gw in gateway_only or not base_url.strip()):
+            if gateway_provider in BEDROCK_PROVIDERS:
+                gw_msg = (
+                    "Enter a regional Bedrock endpoint and API key for this channel test. "
+                    "For IAM at runtime, set AWS_REGION and BEDROCK_USE_AWS_CREDENTIALS=true."
+                )
+            else:
+                gw_msg = (
+                    f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway. "
+                    "Configure an endpoint or relay via LLM_CHANNELS=custom."
+                )
             return self._build_llm_channel_result(
                 success=False,
                 message="LLM channel configuration is invalid",
@@ -1897,6 +2014,10 @@ class SystemConfigService:
             "_dsa_disable_env_expansion": True,
             "_dsa_no_redirects": True,
         }
+        if effective_protocol in {"azure", "azure_ai"}:
+            # The resolver rechecks the operator's configured origin; other ambient env
+            # credentials and expansion remain disabled for submitted channel probes.
+            call_kwargs["_dsa_allow_azure_default_credential"] = True
         if effective_protocol and not is_reserved_hermes_name(channel_name):
             call_kwargs["dsa_channel_protocol"] = effective_protocol
         if effective_api_surface:
@@ -2780,6 +2901,7 @@ class SystemConfigService:
                 raise ConfigConflictError(current_version=current_version)
 
         with self._manager.locked():
+            Config.capture_bootstrap_process_env()
             updated_keys, skipped_masked_keys, new_version = self._manager.apply_updates(
                 updates=updates,
                 sensitive_keys=sensitive_keys,
@@ -2795,7 +2917,7 @@ class SystemConfigService:
                         config = Config.get_instance()
                         config.refresh_stock_list()
                     else:
-                        Config.reset_instance()
+                        Config.reset_instance(preserve_bootstrap_process_env=True)
                         self._reload_runtime_singletons()
                         setup_env(override=True)
                         config = Config.get_instance()
@@ -2809,6 +2931,16 @@ class SystemConfigService:
             self._build_explainability_warnings(
                 submitted_keys=submitted_keys,
                 reload_now=reload_now,
+            )
+        )
+        warnings.extend(
+            self._build_bootstrap_env_override_warnings(
+                updates=updates,
+                skipped_masked_keys=skipped_masked_keys,
+                sensitive_keys=sensitive_keys,
+                mask_token=mask_token,
+                reload_now=reload_now,
+                reload_triggered=reload_triggered,
             )
         )
         update_map = dict(updates)
@@ -2973,6 +3105,70 @@ class SystemConfigService:
         return warnings
 
     @staticmethod
+    def _build_bootstrap_env_override_warnings(
+        *,
+        updates: Sequence[Tuple[str, str]],
+        skipped_masked_keys: Sequence[str],
+        sensitive_keys: Set[str],
+        mask_token: str,
+        reload_now: bool,
+        reload_triggered: bool = False,
+    ) -> List[str]:
+        """Warn when modifying keys originally injected via process/container environment."""
+        skipped = set(skipped_masked_keys)
+        effective_keys: List[str] = []
+        pending_keys: List[str] = []
+        seen: Set[str] = set()
+        for raw_key, new_value in updates:
+            key = raw_key.upper()
+            if key in seen or key in skipped:
+                continue
+            if key in sensitive_keys and new_value == mask_token:
+                continue
+            seen.add(key)
+            bootstrap_value = Config.get_bootstrap_process_env_value(key)
+            if bootstrap_value is None or bootstrap_value == new_value:
+                continue
+            current_env_value = os.environ.get(key)
+            applied_in_process = reload_triggered and (
+                current_env_value == new_value
+                or (
+                    key == "STOCK_LIST"
+                    and split_stock_list(current_env_value or "") == split_stock_list(new_value)
+                )
+            )
+            if applied_in_process:
+                effective_keys.append(key)
+            else:
+                pending_keys.append(key)
+
+        warnings: List[str] = []
+        if effective_keys:
+            keys_text = ", ".join(effective_keys)
+            warnings.append(
+                (
+                    f"{keys_text} 来源于进程/容器启动环境变量（如 Docker env_file 或 environment）。"
+                    "本次修改已在当前进程立即生效并写入 .env，但仅执行 docker restart 后容器仍会重新注入旧环境变量并覆盖 .env；"
+                    "如需持久化生效，请同步更新宿主机 .env / 容器环境变量并重建容器（docker compose up -d --force-recreate）。"
+                )
+            )
+        if pending_keys:
+            keys_text = ", ".join(pending_keys)
+            status_clause = (
+                "本次修改已写入 .env（未重载运行态）"
+                if not reload_now
+                else "本次修改已写入 .env，但当前进程运行态尚未同步更新"
+            )
+            warnings.append(
+                (
+                    f"{keys_text} 来源于进程/容器启动环境变量（如 Docker env_file 或 environment）。"
+                    f"{status_clause}，且重启容器后仍会被旧环境变量覆盖；"
+                    "如需持久化生效，请同步更新宿主机 .env / 容器环境变量并重建容器（docker compose up -d --force-recreate）。"
+                )
+            )
+        return warnings
+
+    @staticmethod
     def _build_runtime_model_cleanup_warnings(
         *,
         previous_map: Dict[str, str],
@@ -3097,23 +3293,64 @@ class SystemConfigService:
         saved_config_map = self._manager.read_config_map()
         display_config_map = self._build_display_config_map(saved_config_map)
         runtime_config_map = self._build_runtime_display_config_map(display_config_map)
+        # Validate against the post-reload effective config: setup_env(override=True)
+        # overwrites os.environ for every key explicitly assigned in .env, while keys
+        # absent from .env (or bare key-only lines) keep their runtime env value.
         effective_map = {
             **runtime_config_map,
             **display_config_map,
         }
         issues: List[Dict[str, Any]] = []
         updated_map: Dict[str, str] = {}
+        seen_reserved_keys: Set[str] = set()
 
         for item in items:
-            key = item["key"].upper()
+            raw_key = str(item.get("key") or "")
             value = item["value"]
+            if not VALID_ENV_KEY_RE.fullmatch(raw_key):
+                issues.append(
+                    {
+                        "key": raw_key.strip() or raw_key,
+                        "code": "invalid_key",
+                        "message": (
+                            "Configuration key must be a valid environment variable name "
+                            "(letters, digits, and underscores, starting with a letter or underscore)."
+                        ),
+                        "severity": "error",
+                        "expected": "^[A-Za-z_][A-Za-z0-9_]*$",
+                        "actual": raw_key,
+                    }
+                )
+                continue
+            key = raw_key.upper()
+            if key in RESERVED_RUNTIME_ENV_KEYS:
+                if key not in seen_reserved_keys:
+                    seen_reserved_keys.add(key)
+                    issues.append(
+                        {
+                            "key": key,
+                            "code": "reserved_runtime_key",
+                            "message": (
+                                f"{key} is managed by the desktop runtime and cannot be "
+                                "modified via the system configuration API"
+                            ),
+                            "severity": "error",
+                        }
+                    )
+                continue
             field_schema = get_field_definition(key, value)
             is_sensitive = bool(field_schema.get("is_sensitive", False))
 
             if (
                 (is_sensitive or key in self._SERVER_MASKED_CONFIG_KEYS or self._is_extra_headers_key(key))
                 and value == mask_token
-                and (saved_config_map.get(key) or key in self._SERVER_MASKED_CONFIG_KEYS or self._is_extra_headers_key(key))
+                and (
+                    effective_map.get(key)
+                    or runtime_config_map.get(key)
+                    or saved_config_map.get(key)
+                    or key in self._SERVER_MASKED_CONFIG_KEYS
+                    or self._is_extra_headers_key(key)
+                )
             ):
                 continue
 
@@ -3144,8 +3381,9 @@ class SystemConfigService:
     # Keys that decide whether ask-stock is served over LiteLLM at all.
     _AGENT_LLM_ROUTE_KEYS = ("AGENT_BACKEND", "AGENT_GENERATION_BACKEND")
     # Keys that switch regular stock analysis into Agent mode. See
-    # src/core/pipeline.py, which reads config.agent_mode and config.agent_skills.
-    _AGENT_ANALYSIS_KEYS = ("AGENT_MODE", "AGENT_SKILLS")
+    # src/core/pipeline.py, which reads config.agent_mode, config.agent_skills,
+    # and config.agent_generation_backend.
+    _AGENT_ANALYSIS_KEYS = ("AGENT_MODE", "AGENT_SKILLS", "AGENT_GENERATION_BACKEND")
 
     @classmethod
     def _update_activates_agent_path(
@@ -3161,8 +3399,10 @@ class SystemConfigService:
 
         - Ask-stock over LiteLLM, decided by AGENT_BACKEND /
           AGENT_GENERATION_BACKEND.
-        - Regular stock analysis in Agent mode, decided by AGENT_MODE or by
-          AGENT_SKILLS naming something other than "all". That path goes through
+        - Regular stock analysis in Agent mode, decided by AGENT_MODE=true or by
+          AGENT_SKILLS naming something other than "all" when the runtime
+          auto-enable decision (:func:`can_auto_enable_agent_for_config`) would
+          actually switch stock analysis into Agent mode. That path goes through
           build_agent_executor and LLMToolAdapter directly and is not governed by
           AGENT_BACKEND, so it needs its own check.
 
@@ -3180,16 +3420,51 @@ class SystemConfigService:
             return False
         # Mirror the runtime parsing exactly so the gate cannot disagree with
         # what the pipeline will actually do.
-        if "AGENT_MODE" in updated_keys:
-            if str(effective_map.get("AGENT_MODE") or "").strip().lower() == "true":
-                return True
-        if "AGENT_SKILLS" in updated_keys:
-            skills = [
-                part.strip()
-                for part in str(effective_map.get("AGENT_SKILLS") or "").split(",")
-                if part.strip()
-            ]
-            if skills and skills != ["all"]:
+        agent_mode_raw = str(effective_map.get("AGENT_MODE") or "").strip()
+        if "AGENT_MODE" in updated_keys and agent_mode_raw.lower() == "true":
+            return True
+        skills = [
+            part.strip()
+            for part in str(effective_map.get("AGENT_SKILLS") or "").split(",")
+            if part.strip()
+        ]
+        if skills and skills != ["all"]:
+            from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+            from src.llm.native_resolve import scoped_env_mapping
+
+            # Bind pending effective_map over os.environ (matching reload
+            # setup_env(override=True)) BEFORE building effective_config so
+            # LITELLM_CONFIG os.environ/VAR references resolve against
+            # pending credentials rather than current process env alone.
+            merged_env = {**os.environ, **effective_map}
+            with scoped_env_mapping(merged_env):
+                effective_config = GenerationBackendStatusService(
+                    effective_map=effective_map
+                ).build_effective_config()
+                # Share runtime fallback derivation with Config._load_from_env()
+                # so both multi-model channels and legacy Gemini fallbacks match.
+                if (
+                    not effective_config.litellm_fallback_models
+                    and not str(effective_map.get("LITELLM_FALLBACK_MODELS") or "").strip()
+                ):
+                    effective_config.litellm_fallback_models = derive_default_litellm_fallback_models(
+                        effective_config.litellm_model,
+                        effective_config.llm_model_list,
+                        blocks_legacy_fallback=effective_config.llm_blocks_legacy_fallback,
+                        gemini_model_fallback=os.getenv(
+                            "GEMINI_MODEL_FALLBACK",
+                            "gemini-3.5-flash-lite",
+                        ),
+                    )
+            effective_config.agent_generation_backend = (
+                effective_map.get("AGENT_GENERATION_BACKEND") or "auto"
+            ).strip().lower()
+            effective_config.agent_litellm_model = (
+                effective_map.get("AGENT_LITELLM_MODEL") or ""
+            ).strip()
+            effective_config.agent_mode = agent_mode_raw.lower() == "true"
+            effective_config._agent_mode_explicit = bool(agent_mode_raw)
+            if can_auto_enable_agent_for_config(effective_config, env=merged_env):
                 return True
         return False
 
@@ -3879,6 +4154,7 @@ class SystemConfigService:
             SlackSender,
             TelegramSender,
             WechatSender,
+            WecomAibotSender,
             DingtalkSender,
         )
 
@@ -3909,6 +4185,16 @@ class SystemConfigService:
                 retryable=any(bool(attempt.get("retryable")) for attempt in attempts),
                 latency_ms=latency_ms,
                 attempts=attempts,
+            )
+
+        if channel == "wecom_aibot":
+            return self._dispatch_wecom_aibot_test(
+                config=config,
+                sender_cls=WecomAibotSender,
+                content=titled_content,
+                target=target,
+                timeout_seconds=timeout_seconds,
+                started_at=started_at,
             )
 
         dispatch = {
@@ -3942,6 +4228,109 @@ class SystemConfigService:
         return self._build_notification_test_result(
             success=ok,
             message=f"{channel} 通知测试成功" if ok else f"{channel} 通知测试失败",
+            error_code=None if ok else "send_failed",
+            stage="notification_send",
+            retryable=False,
+            latency_ms=latency_ms,
+            attempts=[attempt],
+        )
+
+    def _dispatch_wecom_aibot_test(
+        self,
+        *,
+        config: Config,
+        sender_cls: Any,
+        content: str,
+        target: str,
+        timeout_seconds: float,
+        started_at: float,
+    ) -> Dict[str, Any]:
+        """Test WeCom AI Bot push strictly via the active in-process singleton.
+
+        WeCom AI Bot allows only one live WebSocket connection per Bot ID across
+        all processes/containers. Opening a temporary client here would kick off
+        an active conversation client running in another process and steal inbound
+        text callbacks before immediately stopping. Therefore this test reuses
+        only the running in-process singleton with matching credentials and
+        enforces the caller's ``timeout_seconds`` budget end-to-end.
+        """
+        import bot.platforms.wecom_aibot as wecom_mod
+        from src.services.runtime_scheduler import is_runtime_scheduler_child_process
+
+        def _fail(message: str, *, error_code: str, stage: str = "connection_check") -> Dict[str, Any]:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            attempt = {
+                "channel": "wecom_aibot",
+                "success": False,
+                "message": message,
+                "target": target,
+                "error_code": error_code,
+                "stage": stage,
+                "retryable": False,
+                "latency_ms": latency_ms,
+            }
+            return self._build_notification_test_result(
+                success=False,
+                message=message,
+                error_code=error_code,
+                stage=stage,
+                retryable=False,
+                latency_ms=latency_ms,
+                attempts=[attempt],
+            )
+
+        if is_runtime_scheduler_child_process():
+            return _fail(
+                "当前为调度子进程，未持有企微智能机器人长连接；为避免踢掉父进程会话连接，已拒绝在子进程中测试推送。",
+                error_code="connection_not_owned",
+            )
+
+        if not getattr(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", False):
+            return _fail(
+                "未安装 wecom-aibot-python-sdk，无法测试企微智能机器人通知。",
+                error_code="sdk_unavailable",
+            )
+
+        existing = wecom_mod.get_running_wecom_aibot_client()
+        if existing is None:
+            return _fail(
+                "当前进程未运行企微智能机器人长连接客户端；同一 Bot ID 仅允许单条长连接，测试通知不会新建临时连接以免挤掉其他进程中的会话连接，请先启用 WECOM_AIBOT_ENABLED 并启动当前服务长连接后重试。",
+                error_code="client_not_running",
+            )
+
+        if (
+            getattr(existing, "_bot_id", None) != config.wecom_aibot_bot_id
+            or getattr(existing, "_secret", None) != config.wecom_aibot_secret
+        ):
+            return _fail(
+                "当前运行中的企微智能机器人长连接凭据与测试提交的 WECOM_AIBOT_BOT_ID / WECOM_AIBOT_SECRET 不一致；为避免同一 Bot ID 建立重复连接挤掉现有会话客户端，请先保存配置并重启当前服务长连接后再测试。",
+                error_code="credential_mismatch",
+            )
+
+        config.wecom_aibot_enabled = True
+        config.wecom_aibot_push_enabled = True
+        sender = sender_cls(config)
+        ok = bool(
+            sender.send_to_wecom_aibot_chat(
+                content,
+                timeout_seconds=timeout_seconds,
+                allow_lazy_start=False,
+            )
+        )
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        attempt = {
+            "channel": "wecom_aibot",
+            "success": ok,
+            "message": "通知测试发送成功" if ok else "通知测试发送失败",
+            "target": target,
+            "error_code": None if ok else "send_failed",
+            "stage": "notification_send",
+            "retryable": False,
+            "latency_ms": latency_ms,
+        }
+        return self._build_notification_test_result(
+            success=ok,
+            message="wecom_aibot 通知测试成功" if ok else "wecom_aibot 通知测试失败",
             error_code=None if ok else "send_failed",
             stage="notification_send",
             retryable=False,
@@ -4113,6 +4502,10 @@ class SystemConfigService:
     @staticmethod
     def _is_setup_relevant_env_key(key: str) -> bool:
         if key in {
+            "BEDROCK_USE_AWS_CREDENTIALS",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_BEARER_TOKEN_BEDROCK",
             "STOCK_LIST",
             "DATABASE_PATH",
             "LITELLM_CONFIG",
@@ -4122,6 +4515,10 @@ class SystemConfigService:
             "VISION_MODEL",
             "OPENAI_BASE_URL",
             "OLLAMA_API_BASE",
+            "AZURE_USE_DEFAULT_CREDENTIAL",
+            "AZURE_API_BASE",
+            "AZURE_OPENAI_ENDPOINT",
+            "AZURE_AI_API_BASE",
             "FEISHU_STREAM_ENABLED",
         }:
             return True
@@ -4188,17 +4585,17 @@ class SystemConfigService:
     ) -> Dict[str, str]:
         """Merge saved/runtime config with unsaved status/smoke preview items."""
         effective_map = self._build_generation_backend_base_map()
-        saved_map = self._build_display_config_map(self._manager.read_config_map())
-
         for item in self._filter_generation_backend_items(items):
             key = str(item.get("key", "")).strip().upper()
             if not key:
                 continue
             value = "" if item.get("value") is None else str(item.get("value"))
             field_schema = get_field_definition(key, value)
-            if bool(field_schema.get("is_sensitive", False)) and value == mask_token:
-                if key in saved_map:
-                    continue
+            if value == mask_token and (field_schema.get("is_sensitive") or key in self._SERVER_MASKED_CONFIG_KEYS):
+                continue
+            # A draft may turn IAM off but cannot authorize use of a host role.
+            if key == "BEDROCK_USE_AWS_CREDENTIALS" and not parse_env_bool(effective_map.get(key), default=False):
+                continue
             effective_map[key] = value
 
         return self._build_display_config_map(effective_map)
@@ -4269,6 +4666,11 @@ class SystemConfigService:
     @classmethod
     def _provider_has_setup_credentials(cls, provider: str, effective_map: Dict[str, str]) -> bool:
         normalized = canonicalize_llm_channel_protocol(provider)
+        if normalized in {"bedrock", "bedrock_mantle"}:
+            return cls._has_any_config_value(effective_map, ("AWS_REGION", "AWS_DEFAULT_REGION")) and (
+                cls._has_any_config_value(effective_map, ("AWS_BEARER_TOKEN_BEDROCK",))
+                or parse_env_bool(effective_map.get("BEDROCK_USE_AWS_CREDENTIALS"), default=False)
+            )
         if normalized == "ollama":
             return True
         if normalized == "gemini":
@@ -4284,15 +4686,16 @@ class SystemConfigService:
                     "GOOGLE_APPLICATION_CREDENTIALS",
                 ),
             )
-        if normalized == "azure":
-            return cls._has_any_config_value(
-                effective_map,
-                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN"),
+        if normalized in {"azure", "azure_ai"}:
+            from src.llm.native_resolve import allows_azure_default_credential
+
+            keys = (
+                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN")
+                if normalized == "azure"
+                else ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN")
             )
-        if normalized == "azure_ai":
-            return cls._has_any_config_value(
-                effective_map,
-                ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN"),
+            return cls._has_any_config_value(effective_map, keys) or allows_azure_default_credential(
+                normalized, env=effective_map
             )
         if normalized in {"cohere", "cohere_chat"}:
             return cls._has_any_config_value(
@@ -4409,7 +4812,9 @@ class SystemConfigService:
                 base_url,
             ):
                 continue
-            if not api_key and not channel_allows_empty_api_key(resolved_protocol, base_url):
+            if not api_key and not channel_allows_empty_api_key(
+                resolved_protocol, base_url, models=raw_models, env=effective_map
+            ):
                 continue
 
             for raw_model in raw_models:
@@ -4422,15 +4827,15 @@ class SystemConfigService:
     @classmethod
     def _infer_setup_legacy_primary_model(cls, effective_map: Dict[str, str]) -> str:
         if cls._has_any_config_value(effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")):
-            model = (effective_map.get("GEMINI_MODEL") or "gemini-3.6-flash").strip()
+            model = (effective_map.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
             return model if "/" in model else f"gemini/{model}"
         if cls._has_any_config_value(effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY")):
-            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-4-6").strip()
+            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5").strip()
             return model if "/" in model else f"anthropic/{model}"
         if cls._has_any_config_value(effective_map, ("DEEPSEEK_API_KEYS", "DEEPSEEK_API_KEY")):
             return "deepseek/deepseek-flash"
         if cls._has_any_config_value(effective_map, ("OPENAI_API_KEYS", "OPENAI_API_KEY", "AIHUBMIX_KEY")):
-            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.1-sol").strip()
+            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.2-sol").strip()
             openai_base_url = (effective_map.get("OPENAI_BASE_URL") or "").strip() or (
                 "https://aihubmix.com/v1" if (effective_map.get("AIHUBMIX_KEY") or "").strip() else ""
             )
@@ -4456,6 +4861,10 @@ class SystemConfigService:
         channel_models = self._collect_setup_channel_models(effective_map)
 
         if explicit_model:
+            if explicit_model.partition("/")[0] in BEDROCK_PROVIDERS:
+                status = GenerationBackendStatusService(effective_map=effective_map)
+                if issue := status.bedrock_route_issue(explicit_model):
+                    return "", issue[1]
             if _uses_direct_env_provider(explicit_model):
                 return explicit_model, "explicit"
             has_direct_source = self._has_setup_runtime_source_for_model(explicit_model, effective_map)
@@ -4925,6 +5334,8 @@ class SystemConfigService:
             raise ValueError("LLM channel base URL points to a restricted address")
 
         parsed = urlparse(base_url)
+        if MANTLE_BASE.fullmatch(base_url.rstrip("/")):
+            return urlunparse(parsed._replace(path="/v1/models"))
         normalized = (parsed.path or "").rstrip("/")
         for suffix in ("/chat/completions", "/completions"):
             if normalized.endswith(suffix):
@@ -5423,8 +5834,8 @@ class SystemConfigService:
             config_details: Dict[str, Any] = {}
             if config_reason == "unsupported_provider_requires_gateway":
                 config_details["hint_code"] = "gateway_required"
-            elif config_reason == "vertex_auth_dependency_missing":
-                config_details["hint_code"] = "vertex_auth_dependency_missing"
+            elif config_reason in {"vertex_auth_dependency_missing", "azure_auth_dependency_missing"}:
+                config_details["hint_code"] = config_reason
             elif config_reason == "missing_vertex_project":
                 config_details["hint_code"] = "missing_vertex_project"
             elif config_reason in {
@@ -5441,8 +5852,11 @@ class SystemConfigService:
                 config_reason,
                 details=config_details,
             )
+        if native_code == "azure_default_credential_failed":
+            return _LLMDiagnostic("auth", False, str(exc), native_code)
         if isinstance(exc, TimeoutError) or "timeout" in exc_name or "timed out" in text:
-            return _LLMDiagnostic("timeout", True, "LLM request timed out", "timeout")
+            reason = native_code if native_code == "azure_default_credential_timeout" else "timeout"
+            return _LLMDiagnostic("timeout", True, "LLM request timed out", reason)
         if any(token in text for token in ("billing", "balance", "insufficient balance")):
             return _LLMDiagnostic(
                 "quota",
@@ -6277,6 +6691,18 @@ class SystemConfigService:
             or SystemConfigService._collect_llm_channel_models_from_map(effective_map)
         )
         available_model_set = set(available_models)
+        for key in ("LITELLM_MODEL", "LITELLM_FALLBACK_MODELS", "AGENT_LITELLM_MODEL", "VISION_MODEL"):
+            for value in (effective_map.get(key) or "").split(","):
+                model = value.strip()
+                if model in available_model_set or model.partition("/")[0] not in BEDROCK_PROVIDERS:
+                    continue
+                with scoped_env_mapping({**os.environ, **effective_map}):
+                    resolved = resolve_deployment(model)
+                if isinstance(resolved, Unsupported) and resolved.reason == "endpoint_surface_mismatch":
+                    issues.append({
+                        "key": key, "code": resolved.reason, "message": resolved.detail,
+                        "severity": "error", "expected": "compatible Bedrock model and API", "actual": model,
+                    })
         hermes_route_set = set(SystemConfigService._collect_hermes_channel_models_from_map(effective_map))
         mixed_hermes_routes = SystemConfigService._collect_mixed_hermes_routes_from_map(effective_map)
         if not available_model_set:
@@ -6586,7 +7012,9 @@ class SystemConfigService:
             api_key_value=api_key_value,
             model_values=model_values,
             field_prefix=field_prefix,
-            require_base_url=False,
+            require_base_url=field_prefix == "test_channel" and any(
+                model.partition("/")[0].lower() in BEDROCK_PROVIDERS for model in model_values
+            ),
         )
         models_key = f"{field_prefix}_MODELS" if field_prefix != "test_channel" else "models"
         api_surface_key = (
@@ -6648,14 +7076,30 @@ class SystemConfigService:
                         "key": models_key,
                         "code": "responses_requires_openai_model_provider",
                         "message": (
-                            "Responses API surface requires every model to use the OpenAI "
-                            f"provider route; incompatible: {', '.join(incompatible_models[:3])}"
+                            "Responses requires a compatible OpenAI, Azure or Bedrock route. "
+                            f"Incompatible models: {', '.join(incompatible_models[:3])}"
                         ),
                         "severity": "error",
-                        "expected": "openai/<model> or an unprefixed OpenAI-compatible model ID",
+                        "expected": "OpenAI-compatible model ID, Azure deployment or Bedrock Responses model",
                         "actual": ", ".join(incompatible_models[:3]),
                     }
                 )
+
+        if not issues and resolved_protocol == "openai":
+            for raw_model in model_values:
+                model = normalize_llm_channel_model(raw_model, resolved_protocol, base_url_value)
+                if model.partition("/")[0] not in BEDROCK_PROVIDERS:
+                    continue
+                resolved = resolve_deployment(
+                    model, api_base=base_url_value, api_surface=resolved_api_surface,
+                    params={"_dsa_disable_env_expansion": True},
+                )
+                if isinstance(resolved, Unsupported):
+                    issues.append({
+                        "key": models_key, "code": resolved.reason, "message": resolved.detail,
+                        "severity": "error", "expected": "compatible Bedrock model and endpoint",
+                        "actual": raw_model,
+                    })
 
         if not model_values:
             issues.append(
@@ -6771,7 +7215,9 @@ class SystemConfigService:
         # Validate parsed key segments so that inputs like "," or " , " are
         # treated as empty (they produce zero usable keys after split+strip).
         _parsed_api_keys = [seg.strip() for seg in api_key_value.split(",") if seg.strip()]
-        if not _parsed_api_keys and not channel_allows_empty_api_key(resolved_protocol, base_url_value):
+        if not _parsed_api_keys and not channel_allows_empty_api_key(
+            resolved_protocol, base_url_value, models=model_values or ()
+        ):
             issues.append(
                 {
                     "key": api_key_key,

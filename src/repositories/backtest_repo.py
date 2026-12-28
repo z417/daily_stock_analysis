@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime, timedelta
-from typing import List, Optional, Tuple
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, case, delete, desc, func, or_, select
 
 from src.core.backtest_engine import OVERALL_SENTINEL_CODE
+from src.repositories._write_tx import run_repo_write
 from src.services.stock_code_utils import resolve_daily_stock_identity
 
 from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory
@@ -30,6 +31,7 @@ BacktestResultContextRow = Tuple[
     Optional[str],
     Optional[str],
     Optional[int],
+    Optional[str],
 ]
 
 
@@ -99,81 +101,214 @@ class BacktestRepository:
         rerun and query semantics aligned without inserting duplicate rows.
         """
         cutoff_dt = datetime.now() - timedelta(days=min_age_days)
+        base_conditions = [
+            AnalysisHistory.created_at <= cutoff_dt,
+            BacktestResult.eval_window_days == eval_window_days,
+            BacktestResult.engine_version == engine_version,
+            or_(
+                AnalysisHistory.report_type.is_(None),
+                AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
+            ),
+        ]
+        if code:
+            base_conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
 
+        def _resolve_target_analysis_date(
+            context_snapshot: Optional[str],
+            created_at: Optional[datetime],
+        ) -> Optional[date]:
+            analysis_date = self.parse_analysis_date_from_snapshot(context_snapshot)
+            if analysis_date is None and created_at is not None:
+                analysis_date = created_at.date()
+            if analysis_date is None:
+                return None
+            if analysis_date_from is not None and analysis_date < analysis_date_from:
+                return None
+            if analysis_date_to is not None and analysis_date > analysis_date_to:
+                return None
+            return analysis_date
+
+        # Read-only pre-scan so steady-state runs with zero misaligned rows never acquire a write lock.
+        candidate_ids: List[int] = []
         with self.db.get_session() as session:
-            conditions = [
-                AnalysisHistory.created_at <= cutoff_dt,
-                BacktestResult.eval_window_days == eval_window_days,
-                BacktestResult.engine_version == engine_version,
-                or_(
-                    AnalysisHistory.report_type.is_(None),
-                    AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
-                ),
-            ]
-            if code:
-                conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
-
-            rows = session.execute(
-                select(BacktestResult, AnalysisHistory)
+            preview_rows = session.execute(
+                select(
+                    BacktestResult.id,
+                    BacktestResult.analysis_date,
+                    AnalysisHistory.context_snapshot,
+                    AnalysisHistory.created_at,
+                )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
-                .where(and_(*conditions))
+                .where(and_(*base_conditions))
             ).all()
+            for result_id, current_analysis_date, context_snapshot, created_at in preview_rows:
+                target_date = _resolve_target_analysis_date(context_snapshot, created_at)
+                if target_date is not None and current_analysis_date != target_date and result_id is not None:
+                    candidate_ids.append(int(result_id))
 
+        if not candidate_ids:
+            return 0
+
+        def _write(session: Any) -> Tuple[int, set[str]]:
             updated = 0
-            for result, analysis in rows:
-                analysis_date = self.parse_analysis_date_from_snapshot(analysis.context_snapshot)
-                if analysis_date is None and analysis.created_at is not None:
-                    analysis_date = analysis.created_at.date()
-                if analysis_date is None:
-                    continue
-                if analysis_date_from is not None and analysis_date < analysis_date_from:
-                    continue
-                if analysis_date_to is not None and analysis_date > analysis_date_to:
-                    continue
-                if result.analysis_date != analysis_date:
-                    result.analysis_date = analysis_date
-                    updated += 1
-                    if aligned_codes_out is not None and result.code:
-                        aligned_codes_out.add(result.code)
+            attempt_aligned_codes: set[str] = set()
+            for chunk_start in range(0, len(candidate_ids), 500):
+                chunk_ids = candidate_ids[chunk_start:chunk_start + 500]
+                rows = session.execute(
+                    select(BacktestResult, AnalysisHistory)
+                    .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                    .where(and_(BacktestResult.id.in_(chunk_ids), *base_conditions))
+                ).all()
+                for result, analysis in rows:
+                    target_date = _resolve_target_analysis_date(
+                        analysis.context_snapshot,
+                        analysis.created_at,
+                    )
+                    if target_date is not None and result.analysis_date != target_date:
+                        result.analysis_date = target_date
+                        updated += 1
+                        if result.code:
+                            attempt_aligned_codes.add(result.code)
 
-            if updated:
-                session.commit()
-            return updated
+            return updated, attempt_aligned_codes
+
+        updated, committed_codes = run_repo_write(self.db, "align_backtest_result_dates", _write)
+        if aligned_codes_out is not None and committed_codes:
+            aligned_codes_out.update(committed_codes)
+        return int(updated)
 
     def save_result(self, result: BacktestResult) -> None:
         with self.db.get_session() as session:
             session.add(result)
             session.commit()
 
-    def save_results_batch(self, results: List[BacktestResult], *, replace_existing: bool = False) -> int:
+    @staticmethod
+    def _normalize_snapshot_timestamp(value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc)
+        return value
+
+    @classmethod
+    def _matches_expected_snapshot(
+        cls,
+        expected: Tuple[Optional[str], Optional[str], Optional[datetime]],
+        live: Tuple[Optional[str], Optional[str], Optional[datetime]],
+    ) -> bool:
+        exp_code, exp_query_id, exp_created_at = expected
+        live_code, live_query_id, live_created_at = live
+        if str(exp_code or "") != str(live_code or ""):
+            return False
+        norm_exp_qid = str(exp_query_id).strip() or None if exp_query_id is not None else None
+        norm_live_qid = str(live_query_id).strip() or None if live_query_id is not None else None
+        if norm_exp_qid != norm_live_qid:
+            return False
+        if (exp_created_at is None) != (live_created_at is None):
+            return False
+        if exp_created_at is not None and live_created_at is not None:
+            if (exp_created_at.tzinfo is not None) != (live_created_at.tzinfo is not None):
+                exp_utc = exp_created_at.astimezone(timezone.utc)
+                live_utc = live_created_at.astimezone(timezone.utc)
+                return exp_utc == live_utc
+            return cls._normalize_snapshot_timestamp(exp_created_at) == cls._normalize_snapshot_timestamp(live_created_at)
+        return True
+
+    def save_results_batch(
+        self,
+        results: List[BacktestResult],
+        *,
+        replace_existing: bool = False,
+        expected_snapshots: Optional[
+            Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]]
+        ] = None,
+    ) -> int:
         if not results:
             return 0
 
-        with self.db.get_session() as session:
-            try:
-                if replace_existing:
-                    analysis_ids = sorted({r.analysis_history_id for r in results if r.analysis_history_id is not None})
-                    key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in results})
+        def _write(session) -> int:
+            candidate_ids = sorted(
+                {int(r.analysis_history_id) for r in results if r.analysis_history_id is not None}
+            )
+            live_rows = (
+                session.execute(
+                    select(
+                        AnalysisHistory.id,
+                        AnalysisHistory.code,
+                        AnalysisHistory.query_id,
+                        AnalysisHistory.created_at,
+                    ).where(AnalysisHistory.id.in_(candidate_ids))
+                ).all()
+                if candidate_ids
+                else []
+            )
+            live_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {
+                int(row_id): (row_code, row_query_id, row_created_at)
+                for row_id, row_code, row_query_id, row_created_at in live_rows
+            }
 
-                    if analysis_ids and key_pairs:
-                        for window_days, engine_version in key_pairs:
-                            session.execute(
-                                delete(BacktestResult).where(
-                                    and_(
-                                        BacktestResult.analysis_history_id.in_(analysis_ids),
-                                        BacktestResult.eval_window_days == window_days,
-                                        BacktestResult.engine_version == engine_version,
-                                    )
+            valid_results: List[BacktestResult] = []
+            for result in results:
+                history_id = result.analysis_history_id
+                if history_id is None:
+                    continue
+                live_snapshot = live_snapshots.get(int(history_id))
+                if live_snapshot is None:
+                    logger.warning(
+                        "Skipping backtest result for deleted analysis_history_id=%s",
+                        history_id,
+                    )
+                    continue
+                expected_snapshot = (
+                    expected_snapshots.get(int(history_id))
+                    if expected_snapshots is not None
+                    else None
+                )
+                if expected_snapshot is not None and not self._matches_expected_snapshot(
+                    expected_snapshot,
+                    live_snapshot,
+                ):
+                    logger.warning(
+                        "Skipping backtest result for replaced analysis_history_id=%s",
+                        history_id,
+                    )
+                    continue
+                valid_results.append(result)
+
+            if not valid_results:
+                return 0
+
+            if replace_existing:
+                analysis_ids = sorted(
+                    {int(r.analysis_history_id) for r in valid_results if r.analysis_history_id is not None}
+                )
+                key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in valid_results})
+
+                if analysis_ids and key_pairs:
+                    for window_days, engine_version in key_pairs:
+                        session.execute(
+                            delete(BacktestResult).where(
+                                and_(
+                                    BacktestResult.analysis_history_id.in_(analysis_ids),
+                                    BacktestResult.eval_window_days == window_days,
+                                    BacktestResult.engine_version == engine_version,
                                 )
                             )
+                        )
 
-                session.add_all(results)
+            session.add_all(valid_results)
+            return len(valid_results)
+
+        try:
+            if hasattr(self.db, "_run_write_transaction"):
+                return int(self.db._run_write_transaction("save_backtest_results_batch", _write))
+            with self.db.get_session() as session:
+                saved_count = _write(session)
                 session.commit()
-                return len(results)
-            except Exception as exc:
-                session.rollback()
-                logger.error(f"Failed to batch save backtest results: {exc}")
-                raise
+                return saved_count
+        except Exception as exc:
+            logger.error(f"Failed to batch save backtest results: {exc}")
+            raise
 
     def get_results_paginated(
         self,
@@ -217,6 +352,7 @@ class BacktestRepository:
                     AnalysisHistory.raw_result,
                     AnalysisHistory.report_type,
                     AnalysisHistory.sentiment_score,
+                    AnalysisHistory.query_id,
                 )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
                 .where(where_clause)
@@ -259,6 +395,7 @@ class BacktestRepository:
                     AnalysisHistory.raw_result,
                     AnalysisHistory.report_type,
                     AnalysisHistory.sentiment_score,
+                    AnalysisHistory.query_id,
                 )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
                 .where(where_clause)
